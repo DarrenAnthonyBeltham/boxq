@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\Ocr\ScanInvoiceRequest;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -9,112 +11,120 @@ use Throwable;
 
 class OcrController extends Controller
 {
-    public function scanInvoice(Request $request)
+    public function scanInvoice(ScanInvoiceRequest $request): JsonResponse
     {
-        $user = $request->user();
+        $apiKey = (string) config('services.mindee.api_key');
+        $modelId = (string) config('services.mindee.model_id');
 
-        if (!in_array($user->role, ['finance', 'admin', 'vendor'])) {
-            return response()->json(['message' => 'Unauthorized'], 403);
-        }
-
-        $request->validate([
-            'invoice' => 'required|file|mimes:pdf,jpg,jpeg,png|max:5120'
-        ]);
-
-        $apiKey  = env('MINDEE_API_KEY');
-        $modelId = env('MINDEE_MODEL_ID');
-
-        if (empty($apiKey) || empty($modelId)) {
-            return response()->json(['error' => 'ENV_MISSING'], 500);
+        if ($apiKey === '' || $modelId === '') {
+            return response()->json(['error' => 'OCR_NOT_CONFIGURED'], 503);
         }
 
         try {
-            $enqueueResponse = Http::withHeaders([
-                'Authorization' => $apiKey,
-            ])->attach(
-                'file',
-                file_get_contents($request->file('invoice')->getRealPath()),
-                $request->file('invoice')->getClientOriginalName()
-            )->post('https://api-v2.mindee.net/v2/products/extraction/enqueue', [
-                'model_id' => $modelId,
-            ]);
+            $response = Http::withHeaders(['Authorization' => $apiKey])
+                ->timeout(60)
+                ->attach(
+                    'file',
+                    file_get_contents($request->file('invoice')->getRealPath()),
+                    $request->file('invoice')->getClientOriginalName()
+                )
+                ->post($this->baseUrl().'/v2/products/extraction/enqueue', [
+                    'model_id' => $modelId,
+                ]);
 
-            if (!$enqueueResponse->successful()) {
-                Log::error('OCR Enqueue failed: ' . $enqueueResponse->body());
-                return response()->json(['error' => 'ENQUEUE_FAILED', 'message' => $enqueueResponse->json()], 500);
+            if (! $response->successful()) {
+                Log::error('OCR enqueue failed.', ['status' => $response->status()]);
+
+                return response()->json(['error' => 'ENQUEUE_FAILED'], 502);
             }
 
-            $jobData    = $enqueueResponse->json();
-            $jobId      = $jobData['job']['id'] ?? null;
-            $pollingUrl = $jobData['job']['polling_url'] ?? null;
+            $jobId = $response->json('job.id');
 
-            if (!$jobId || !$pollingUrl) {
-                return response()->json(['error' => 'NO_JOB_ID'], 500);
+            if (! $jobId) {
+                return response()->json(['error' => 'NO_JOB_ID'], 502);
             }
 
             return response()->json([
-                'status'      => 'processing',
-                'job_id'      => $jobId,
-                'polling_url' => $pollingUrl,
+                'status' => 'processing',
+                'job_id' => $jobId,
             ], 202);
+        } catch (Throwable $exception) {
+            Log::error('OCR enqueue crashed.', ['error' => $exception->getMessage()]);
 
-        } catch (Throwable $e) {
-            Log::error('OCR ENQUEUE CRASH: ' . $e->getMessage());
-            return response()->json(['error' => 'SDK_CRASH', 'message' => $e->getMessage()], 500);
+            return response()->json(['error' => 'OCR_UNAVAILABLE'], 502);
         }
     }
 
-    public function pollInvoice(Request $request)
+    public function pollInvoice(Request $request): JsonResponse
     {
-        $user = $request->user();
+        $apiKey = (string) config('services.mindee.api_key');
 
-        if (!in_array($user->role, ['finance', 'admin', 'vendor'])) {
-            return response()->json(['message' => 'Unauthorized'], 403);
+        if ($apiKey === '') {
+            return response()->json(['error' => 'OCR_NOT_CONFIGURED'], 503);
         }
 
-        $request->validate(['job_id' => 'required|string']);
-
-        $apiKey = env('MINDEE_API_KEY');
-        $jobId  = $request->input('job_id');
+        $validated = $request->validate([
+            'job_id' => ['required', 'string', 'max:255'],
+        ]);
 
         try {
-            $pollResponse = Http::withHeaders([
-                'Authorization' => $apiKey,
-            ])->get("https://api-v2.mindee.net/v2/jobs/{$jobId}");
+            $poll = Http::withHeaders(['Authorization' => $apiKey])
+                ->timeout(30)
+                ->get($this->baseUrl().'/v2/jobs/'.$validated['job_id']);
 
-            $pollData = $pollResponse->json();
-            $status   = $pollData['job']['status'] ?? 'Processing';
+            if (! $poll->successful()) {
+                return response()->json(['error' => 'POLL_FAILED'], 502);
+            }
+
+            $status = (string) ($poll->json('job.status') ?? 'Processing');
 
             if ($status === 'Failed') {
-                return response()->json(['error' => 'JOB_FAILED', 'message' => $pollData], 500);
+                return response()->json(['error' => 'JOB_FAILED'], 422);
             }
 
             if ($status !== 'Processed') {
                 return response()->json(['status' => 'processing'], 202);
             }
 
-            $resultUrl      = $pollData['job']['result_url'] ?? null;
-            $resultResponse = Http::withHeaders([
-                'Authorization' => $apiKey,
-            ])->get($resultUrl);
+            $resultUrl = (string) $poll->json('job.result_url');
 
-            $result = $resultResponse->json();
-            $fields = $result['inference']['result']['fields'] ?? [];
+            if ($resultUrl === '' || ! $this->isTrustedUrl($resultUrl)) {
+                return response()->json(['error' => 'INVALID_RESULT_URL'], 502);
+            }
 
-            $amount     = $fields['total_amount']['value']  ?? $fields['total_net']['value']   ?? null;
-            $vendorName = $fields['supplier_name']['value'] ?? $fields['vendor_name']['value'] ?? null;
-            $taxAmount  = $fields['total_tax']['value']     ?? $fields['tax_amount']['value']  ?? null;
+            $result = Http::withHeaders(['Authorization' => $apiKey])
+                ->timeout(30)
+                ->get($resultUrl);
+
+            if (! $result->successful()) {
+                return response()->json(['error' => 'RESULT_FETCH_FAILED'], 502);
+            }
+
+            $fields = $result->json('inference.result.fields') ?? [];
 
             return response()->json([
-                'status'      => 'done',
-                'amount'      => $amount,
-                'vendor_name' => $vendorName,
-                'tax_amount'  => $taxAmount,
+                'status' => 'done',
+                'amount' => $fields['total_amount']['value'] ?? $fields['total_net']['value'] ?? null,
+                'vendor_name' => $fields['supplier_name']['value'] ?? $fields['vendor_name']['value'] ?? null,
+                'tax_amount' => $fields['total_tax']['value'] ?? $fields['tax_amount']['value'] ?? null,
             ]);
+        } catch (Throwable $exception) {
+            Log::error('OCR poll crashed.', ['error' => $exception->getMessage()]);
 
-        } catch (Throwable $e) {
-            Log::error('OCR POLL CRASH: ' . $e->getMessage());
-            return response()->json(['error' => 'POLL_CRASH', 'message' => $e->getMessage()], 500);
+            return response()->json(['error' => 'POLL_UNAVAILABLE'], 502);
         }
+    }
+
+    private function baseUrl(): string
+    {
+        return rtrim((string) config('services.mindee.base_url'), '/');
+    }
+
+    private function isTrustedUrl(string $url): bool
+    {
+        $baseHost = parse_url($this->baseUrl(), PHP_URL_HOST);
+        $urlHost = parse_url($url, PHP_URL_HOST);
+
+        return is_string($baseHost) && is_string($urlHost) && strcasecmp($baseHost, $urlHost) === 0;
     }
 }

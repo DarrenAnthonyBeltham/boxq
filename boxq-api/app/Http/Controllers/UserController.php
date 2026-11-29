@@ -2,113 +2,115 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\User\StoreUserRequest;
+use App\Http\Requests\User\UpdateDelegationRequest;
+use App\Http\Requests\User\UpdateUserRequest;
+use App\Http\Resources\UserResource;
 use App\Models\User;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Hash;
-use Carbon\Carbon;
+use Illuminate\Support\Carbon;
 
 class UserController extends Controller
 {
     public function index(Request $request)
     {
-        $user = $request->user();
-        
-        if ($user->role !== 'admin') {
-            $users = User::select('_id', 'name', 'email', 'department', 'role')->get();
-            return response()->json($users);
+        $this->authorize('viewAny', User::class);
+
+        $currentUser = $request->user();
+
+        if (! $currentUser->isAdmin()) {
+            return UserResource::collection(
+                User::query()
+                    ->where('is_active', '!=', false)
+                    ->where('role', '!=', User::ROLE_VENDOR)
+                    ->orderBy('name')
+                    ->get()
+            )->resolve();
         }
 
         $query = User::query();
 
         if ($request->filled('search')) {
-            $search = $request->search;
-            $query->where('name', 'like', "%{$search}%")
-                  ->orWhere('email', 'like', "%{$search}%")
-                  ->orWhere('department', 'like', "%{$search}%");
+            $search = (string) $request->input('search');
+            $query->where(function ($builder) use ($search) {
+                $builder->where('name', 'like', "%{$search}%")
+                    ->orWhere('email', 'like', "%{$search}%")
+                    ->orWhere('department', 'like', "%{$search}%");
+            });
         }
 
-        $users = $query->orderBy('created_at', 'desc')->paginate(15);
-        return response()->json($users);
+        return UserResource::collection(
+            $query->orderBy('created_at', 'desc')->paginate((int) config('boxq.pagination.per_page'))
+        );
     }
 
-    public function store(Request $request)
+    public function store(StoreUserRequest $request): JsonResponse
     {
-        $currentUser = $request->user();
-
-        if ($currentUser->role !== 'admin') {
-            return response()->json(['message' => 'Unauthorized. Only admins can create users.'], 403);
-        }
-
-        $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'email' => 'required|string|email|max:255|unique:users',
-            'password' => 'required|string|min:8',
-            'role' => 'required|string|in:employee,manager,finance,admin,vendor',
-            'department' => 'required|string|max:255',
-        ]);
+        $validated = $request->validated();
 
         $user = User::create([
             'name' => $validated['name'],
-            'email' => $validated['email'],
-            'password' => Hash::make($validated['password']),
+            'email' => strtolower(trim($validated['email'])),
+            'password' => $validated['password'],
             'role' => $validated['role'],
             'department' => $validated['department'],
+            'is_active' => $validated['is_active'] ?? true,
+            'preferences' => [
+                'email_on_status' => true,
+                'email_on_new' => true,
+            ],
         ]);
 
-        return response()->json($user, 201);
+        return response()->json(new UserResource($user), 201);
     }
 
-    public function update(Request $request, $id)
+    public function show(Request $request, User $user): UserResource
     {
-        $currentUser = $request->user();
+        $this->authorize('view', $user);
 
-        if ($currentUser->role !== 'admin') {
-            return response()->json(['message' => 'Unauthorized. Only admins can edit users.'], 403);
-        }
-
-        $userToEdit = User::findOrFail($id);
-
-        $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'email' => 'required|string|email|max:255|unique:users,email,' . $id . ',_id',
-            'password' => 'nullable|string|min:8',
-            'role' => 'required|string|in:employee,manager,finance,admin,vendor',
-            'department' => 'required|string|max:255',
-        ]);
-
-        $userToEdit->name = $validated['name'];
-        $userToEdit->email = $validated['email'];
-        $userToEdit->role = $validated['role'];
-        $userToEdit->department = $validated['department'];
-
-        if (!empty($validated['password'])) {
-            $userToEdit->password = Hash::make($validated['password']);
-        }
-
-        $userToEdit->save();
-
-        return response()->json($userToEdit);
+        return new UserResource($user);
     }
 
-    public function setDelegation(Request $request)
+    public function update(UpdateUserRequest $request, User $user): UserResource
     {
-        $user = $request->user();
+        $validated = $request->validated();
 
-        if ($user->role !== 'manager') {
-            return response()->json(['message' => 'Only managers can delegate approvals.'], 403);
+        if (array_key_exists('email', $validated)) {
+            $validated['email'] = strtolower(trim($validated['email']));
         }
 
-        $validated = $request->validate([
-            'delegated_to_id' => 'nullable|string|exists:users,_id',
-            'delegation_start' => 'nullable|date',
-            'delegation_end' => 'nullable|date|after_or_equal:delegation_start',
-        ]);
+        if (! empty($validated['password'])) {
+            $user->password = $validated['password'];
+            unset($validated['password']);
+        } elseif (array_key_exists('password', $validated)) {
+            unset($validated['password']);
+        }
 
-        $user->delegated_to_id = $validated['delegated_to_id'];
-        $user->delegation_start = $validated['delegation_start'] ? Carbon::parse($validated['delegation_start'])->format('Y-m-d') : null;
-        $user->delegation_end = $validated['delegation_end'] ? Carbon::parse($validated['delegation_end'])->format('Y-m-d') : null;
+        $user->fill($validated);
         $user->save();
 
-        return response()->json(['message' => 'Delegation settings updated successfully.', 'user' => $user]);
+        if (array_key_exists('is_active', $validated) && $validated['is_active'] === false) {
+            $user->tokens()->delete();
+        }
+
+        return new UserResource($user);
+    }
+
+    public function setDelegation(UpdateDelegationRequest $request): JsonResponse
+    {
+        $user = $request->user();
+        $validated = $request->validated();
+
+        $user->delegated_to_id = $validated['delegated_to_id'] ?? null;
+        $user->delegation_start = ! empty($validated['delegation_start'])
+            ? Carbon::parse($validated['delegation_start'])->toDateString()
+            : null;
+        $user->delegation_end = ! empty($validated['delegation_end'])
+            ? Carbon::parse($validated['delegation_end'])->toDateString()
+            : null;
+        $user->save();
+
+        return response()->json(new UserResource($user));
     }
 }

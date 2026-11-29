@@ -9,11 +9,19 @@ class Vendor extends Model
 {
     use HasFactory;
 
+    protected $connection = 'mongodb';
+    protected $collection = 'vendors';
+
     protected $fillable = [
         'name',
         'tax_id',
         'payment_terms',
         'email',
-        'address'
+        'address',
+        'is_active',
+    ];
+
+    protected $casts = [
+        'is_active' => 'boolean',
     ];
 }

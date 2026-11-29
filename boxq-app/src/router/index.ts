@@ -122,7 +122,7 @@ router.beforeEach((to, from, next) => {
     try {
       const user = JSON.parse(userStr);
       userRole = user.role || '';
-    } catch (e) {}
+    } catch {}
   }
 
   if (to.meta.requiresAuth && !token) {

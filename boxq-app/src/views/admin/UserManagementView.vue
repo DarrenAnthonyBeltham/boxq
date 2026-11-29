@@ -42,7 +42,12 @@ const fetchUsers = async (page = 1) => {
     try {
         const response = await api.get('/users', { params: { page, search: searchQuery.value } });
         users.value = response.data.data;
-        pagination.value = { current_page: response.data.current_page, last_page: response.data.last_page, total: response.data.total };
+        const meta = response.data.meta || response.data;
+        pagination.value = {
+            current_page: meta.current_page ?? 1,
+            last_page: meta.last_page ?? 1,
+            total: meta.total ?? users.value.length
+        };
     } catch (error) {
         toast.error("Failed to load users.");
     } finally {

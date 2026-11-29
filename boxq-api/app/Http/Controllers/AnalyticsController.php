@@ -2,77 +2,83 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\Requisition;
+use App\Http\Resources\AuditLogResource;
 use App\Models\AuditLog;
-use Illuminate\Http\Request;
+use App\Models\Requisition;
 use App\Services\AnalyticsService;
+use Illuminate\Http\Request;
 
 class AnalyticsController extends Controller
 {
-    protected $analyticsService;
-
-    public function __construct(AnalyticsService $analyticsService)
+    public function __construct(private readonly AnalyticsService $analyticsService)
     {
-        $this->analyticsService = $analyticsService;
     }
 
     public function dashboard(Request $request)
     {
-        $stats = $this->analyticsService->getDashboardStats();
-        return response()->json($stats);
-    }
+        $this->authorize('viewAny', Requisition::class);
 
-    public function auditLogs(Request $request, $id)
-    {
         $user = $request->user();
-        $requisition = Requisition::findOrFail($id);
 
-        if (!in_array($user->role, ['admin', 'finance']) && $requisition->user_id !== $user->id) {
-            if (!($user->role === 'manager' && $requisition->department === $user->department)) {
-                return response()->json(['message' => 'Unauthorized'], 403);
-            }
+        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isManager()) {
+            return response()->json(['message' => 'Analytics are restricted to managers, finance, and admins.'], 403);
         }
 
-        $logs = AuditLog::where('requisition_id', $id)
-                        ->orderBy('created_at', 'desc')
-                        ->get();
+        return response()->json($this->analyticsService->getDashboardStats());
+    }
 
-        return response()->json($logs);
+    public function auditLogs(Request $request, Requisition $requisition)
+    {
+        $this->authorize('view', $requisition);
+
+        return AuditLogResource::collection(
+            AuditLog::query()
+                ->where('requisition_id', (string) $requisition->getKey())
+                ->orderBy('created_at', 'desc')
+                ->get()
+        )->resolve();
     }
 
     public function exportCsv(Request $request)
     {
+        $user = $request->user();
+
+        if (! $user->isAdmin() && ! $user->isFinance()) {
+            return response()->json(['message' => 'Only finance and admins can export financial data.'], 403);
+        }
+
         $headers = [
             'Content-Type' => 'text/csv',
             'Content-Disposition' => 'attachment; filename="boxq_financial_export.csv"',
         ];
 
-        $callback = function() {
+        return response()->stream(function () {
             $file = fopen('php://output', 'w');
-            
-            fputcsv($file, ['ID', 'Requester', 'Department', 'Status', 'Currency', 'Total Price', 'Exchange Rate', 'USD Equivalent', 'Amount Paid', 'Created At']);
 
-            foreach (Requisition::orderBy('created_at', 'desc')->cursor() as $req) {
-                $rate = max((float) $req->exchange_rate, 1);
-                $usdValue = $req->currency === 'IDR' ? ((float) $req->total_price / $rate) : (float) $req->total_price;
-                
-                fputcsv($file, [
-                    $req->id,
-                    $req->requester,
-                    $req->department,
-                    $req->status,
-                    $req->currency,
-                    $req->total_price,
-                    $req->exchange_rate,
-                    round($usdValue, 2),
-                    $req->amount_paid ?? 0,
-                    $req->created_at
-                ]);
-            }
-            
+            fputcsv($file, [
+                'ID', 'Requester', 'Department', 'Status', 'Currency', 'Total Price',
+                'Exchange Rate', 'USD Equivalent', 'Amount Paid (IDR)', 'Created At', 'Paid At',
+            ]);
+
+            Requisition::query()->orderBy('created_at', 'desc')->chunk(500, function ($requisitions) use ($file) {
+                foreach ($requisitions as $requisition) {
+                    fputcsv($file, [
+                        (string) $requisition->getKey(),
+                        $requisition->requester,
+                        $requisition->department,
+                        $requisition->status,
+                        $requisition->currency,
+                        $requisition->total_price,
+                        $requisition->exchange_rate,
+                        $requisition->baseAmountUsd(),
+                        $requisition->amount_paid ?? 0,
+                        $requisition->created_at,
+                        $requisition->paid_at,
+                    ]);
+                }
+            });
+
             fclose($file);
-        };
-
-        return response()->stream($callback, 200, $headers);
+        }, 200, $headers);
     }
 }

@@ -2,59 +2,64 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\Catalog\StoreProductRequest;
+use App\Http\Requests\Catalog\UpdateProductRequest;
+use App\Http\Resources\ProductResource;
 use App\Models\Product;
 use Illuminate\Http\Request;
 
 class ProductController extends Controller
 {
-    public function index()
+    public function index(Request $request)
     {
-        return response()->json(Product::where('is_active', true)->get());
+        $this->authorize('viewAny', Product::class);
+
+        $query = Product::query()->orderBy('name');
+
+        if (! $request->boolean('include_inactive')) {
+            $query->where('is_active', '!=', false);
+        }
+
+        if ($request->filled('search')) {
+            $search = (string) $request->input('search');
+            $query->where(function ($builder) use ($search) {
+                $builder->where('name', 'like', "%{$search}%")
+                    ->orWhere('sku', 'like', "%{$search}%")
+                    ->orWhere('category', 'like', "%{$search}%");
+            });
+        }
+
+        return ProductResource::collection($query->get())->resolve();
     }
 
-    public function store(Request $request)
+    public function store(StoreProductRequest $request)
     {
-        $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'sku' => 'required|string|unique:products',
-            'description' => 'nullable|string',
-            'category' => 'required|string',
-            'price' => 'required|numeric|min:0',
-            'is_active' => 'boolean'
-        ]);
+        $product = Product::create($request->validated());
 
-        $product = Product::create($validated);
-
-        return response()->json($product, 201);
+        return response()->json(new ProductResource($product), 201);
     }
 
-    public function show($id)
+    public function show(Product $product): ProductResource
     {
-        $product = Product::findOrFail($id);
-        return response()->json($product);
+        $this->authorize('view', $product);
+
+        return new ProductResource($product);
     }
 
-    public function update(Request $request, $id)
+    public function update(UpdateProductRequest $request, Product $product): ProductResource
     {
-        $product = Product::findOrFail($id);
+        $product->fill($request->validated());
+        $product->save();
 
-        $validated = $request->validate([
-            'name' => 'string|max:255',
-            'sku' => 'string|unique:products,sku,' . $id . ',_id',
-            'description' => 'nullable|string',
-            'category' => 'string',
-            'price' => 'numeric|min:0',
-            'is_active' => 'boolean'
-        ]);
-
-        $product->update($validated);
-
-        return response()->json($product);
+        return new ProductResource($product);
     }
 
-    public function destroy($id)
+    public function destroy(Product $product)
     {
-        Product::findOrFail($id)->delete();
+        $this->authorize('delete', $product);
+
+        $product->delete();
+
         return response()->json(null, 204);
     }
 }

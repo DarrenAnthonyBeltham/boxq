@@ -9,8 +9,15 @@ class Budget extends Model
 {
     use HasFactory;
 
+    protected $connection = 'mongodb';
+    protected $collection = 'budgets';
+
     protected $fillable = [
         'department',
-        'monthly_limit'
+        'monthly_limit',
+    ];
+
+    protected $casts = [
+        'monthly_limit' => 'float',
     ];
 }

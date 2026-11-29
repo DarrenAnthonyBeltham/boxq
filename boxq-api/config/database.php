@@ -33,11 +33,8 @@ return [
 
         'mongodb' => [
             'driver'   => 'mongodb',
-            'dsn'      => env('DB_URI', 'mongodb+srv://admin:Password123@cluster0.qnvyxa4.mongodb.net/?appName=Cluster0'),
+            'dsn'      => env('DB_URI'),
             'database' => env('DB_DATABASE', 'boxq_db'),
-            
-            'host'     => '127.0.0.1',
-            'port'     => 27017,
         ],
 
         'sqlite' => [
