@@ -246,8 +246,13 @@ const submitRequest = async (targetStatus: 'Pending' | 'Draft') => {
         router.push('/');
     } catch (error) {
         if (axios.isAxiosError(error) && error.response) {
-            if (error.response.data?.error) {
-                errorMessage.value = error.response.data.error;
+            const firstValidationError = error.response.data?.errors
+                ? Object.values(error.response.data.errors).flat()[0]
+                : null;
+            if (typeof firstValidationError === 'string' && firstValidationError) {
+                errorMessage.value = firstValidationError;
+            } else if (error.response.data?.message || error.response.data?.error) {
+                errorMessage.value = error.response.data.message || error.response.data.error;
             } else if (error.response.status === 401) {
                 errorMessage.value = "Session expired. Please log out and log back in.";
             } else if (error.response.status === 422) {

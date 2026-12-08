@@ -2,77 +2,98 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\Auth\LoginRequest;
+use App\Http\Requests\Auth\RegisterRequest;
+use App\Http\Resources\UserResource;
 use App\Models\User;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class AuthController extends Controller
 {
-    public function register(Request $request)
+    public function register(RegisterRequest $request): JsonResponse
     {
-        $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'email' => 'required|string|email|max:255|unique:users',
-            'password' => 'required|string|min:8',
-            'department' => 'required|string',
-            'role' => 'required|string|in:employee,manager,finance,admin'
-        ]);
+        if (! (bool) config('boxq.registration.allow_public')) {
+            return response()->json([
+                'message' => 'Public registration is disabled. Please contact your administrator.',
+            ], 403);
+        }
 
-        $plainTextToken = Str::random(60);
+        $validated = $request->validated();
 
         $user = User::create([
             'name' => $validated['name'],
             'email' => strtolower(trim($validated['email'])),
-            'password' => Hash::make($validated['password']),
+            'password' => $validated['password'],
             'department' => $validated['department'],
-            'role' => $validated['role'],
-            'api_token' => hash('sha256', $plainTextToken)
+            'role' => (string) config('boxq.registration.default_role'),
+            'is_active' => true,
+            'preferences' => [
+                'email_on_status' => true,
+                'email_on_new' => true,
+            ],
         ]);
 
         return response()->json([
-            'token' => $plainTextToken,
-            'user' => $user
+            'token' => $this->issueToken($user),
+            'user' => new UserResource($user),
         ], 201);
     }
 
-    public function login(Request $request)
+    public function login(LoginRequest $request): JsonResponse
     {
-        $request->validate([
-            'email' => 'required|email',
-            'password' => 'required',
-        ]);
+        $validated = $request->validated();
+        $email = strtolower(trim($validated['email']));
 
-        $email = strtolower(trim($request->email));
-        $user = User::where('email', $email)->first();
+        $user = User::query()->where('email', $email)->first();
 
-        if (!$user) {
-            return response()->json(['message' => 'No account found for this email.'], 404);
+        if (! $user || ! Hash::check($validated['password'], (string) $user->password)) {
+            throw ValidationException::withMessages([
+                'email' => ['The provided credentials are incorrect.'],
+            ]);
         }
 
-        if (!Hash::check($request->password, $user->password)) {
-            return response()->json(['message' => 'Incorrect password.'], 401);
+        if (! $user->isActive()) {
+            return response()->json(['message' => 'This account has been deactivated.'], 403);
         }
 
-        $plainTextToken = Str::random(60);
-        $user->api_token = hash('sha256', $plainTextToken);
-        $user->save();
+        $user->forceFill(['last_login_at' => now()])->save();
 
         return response()->json([
-            'token' => $plainTextToken,
-            'user' => $user
+            'token' => $this->issueToken($user),
+            'user' => new UserResource($user),
         ]);
     }
 
-    public function logout(Request $request)
+    private function issueToken(User $user): string
     {
-        $user = $request->user();
-        
-        if ($user) {
-            $user->api_token = null;
-            $user->save();
+        $plainTextToken = $user->generateTokenString();
+
+        $token = $user->tokens()->create([
+            'name' => 'api',
+            'token' => hash('sha256', $plainTextToken),
+            'abilities' => ['*'],
+            'expires_at' => now()->addMinutes((int) config('sanctum.expiration')),
+        ]);
+
+        return $token->getKey().'|'.$plainTextToken;
+    }
+
+    public function logout(Request $request): JsonResponse
+    {
+        $token = $request->user()?->currentAccessToken();
+
+        if ($token && method_exists($token, 'delete')) {
+            $token->delete();
         }
 
         return response()->json(['message' => 'Logged out successfully']);
+    }
+
+    public function me(Request $request): UserResource
+    {
+        return new UserResource($request->user());
     }
 }

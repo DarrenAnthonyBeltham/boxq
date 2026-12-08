@@ -2,12 +2,27 @@
 
 namespace App\Models;
 
-use MongoDB\Laravel\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
+use Laravel\Sanctum\HasApiTokens;
+use MongoDB\Laravel\Auth\User as Authenticatable;
 
 class User extends Authenticatable
 {
-    use Notifiable;
+    use HasApiTokens, Notifiable;
+
+    public const ROLE_EMPLOYEE = 'employee';
+    public const ROLE_MANAGER = 'manager';
+    public const ROLE_FINANCE = 'finance';
+    public const ROLE_ADMIN = 'admin';
+    public const ROLE_VENDOR = 'vendor';
+
+    public const ROLES = [
+        self::ROLE_EMPLOYEE,
+        self::ROLE_MANAGER,
+        self::ROLE_FINANCE,
+        self::ROLE_ADMIN,
+        self::ROLE_VENDOR,
+    ];
 
     protected $connection = 'mongodb';
     protected $collection = 'users';
@@ -18,16 +33,20 @@ class User extends Authenticatable
         'password',
         'department',
         'role',
+        'is_active',
+        'preferences',
         'delegated_to_id',
         'delegation_start',
         'delegation_end',
-        'api_token'
+        'api_token',
+        'last_login_at',
+        'avatar',
     ];
 
     protected $hidden = [
         'password',
         'remember_token',
-        'api_token'
+        'api_token',
     ];
 
     protected function casts(): array
@@ -35,6 +54,86 @@ class User extends Authenticatable
         return [
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
+            'is_active' => 'boolean',
+            'preferences' => 'array',
+            'delegation_start' => 'date',
+            'delegation_end' => 'date',
+            'last_login_at' => 'datetime',
         ];
+    }
+
+    public function isActive(): bool
+    {
+        return $this->is_active !== false;
+    }
+
+    public function hasRole(string ...$roles): bool
+    {
+        return in_array($this->role, $roles, true);
+    }
+
+    public function isAdmin(): bool
+    {
+        return $this->hasRole(self::ROLE_ADMIN);
+    }
+
+    public function isFinance(): bool
+    {
+        return $this->hasRole(self::ROLE_FINANCE);
+    }
+
+    public function isManager(): bool
+    {
+        return $this->hasRole(self::ROLE_MANAGER);
+    }
+
+    public function isVendor(): bool
+    {
+        return $this->hasRole(self::ROLE_VENDOR);
+    }
+
+    public function notificationPreference(string $key, bool $default = true): bool
+    {
+        $preferences = $this->preferences;
+
+        if (! is_array($preferences) || ! array_key_exists($key, $preferences)) {
+            return $default;
+        }
+
+        return (bool) $preferences[$key];
+    }
+
+    /**
+     * Departments this user may approve for because a manager delegated to them.
+     *
+     * @return array<int, string>
+     */
+    public function delegatedDepartments(): array
+    {
+        $today = now()->toDateString();
+
+        return static::query()
+            ->where('delegated_to_id', (string) $this->getKey())
+            ->whereNotNull('delegation_start')
+            ->where('delegation_start', '<=', $today)
+            ->where('delegation_end', '>=', $today)
+            ->pluck('department')
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    public function canApproveStage(string $stage): bool
+    {
+        if ($this->isAdmin()) {
+            return true;
+        }
+
+        return match ($stage) {
+            'Manager' => $this->isManager(),
+            'Finance Director' => $this->isFinance(),
+            default => false,
+        };
     }
 }

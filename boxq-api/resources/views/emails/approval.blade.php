@@ -19,13 +19,17 @@
                 <h2 style="margin-top: 0; color: #1e293b; font-size: 20px;">Approval Required</h2>
                 <p style="color: #475569; font-size: 16px; line-height: 1.5; margin-bottom: 24px;">
                     <strong>{{ $requisition->requester }}</strong> has submitted a purchase request that requires your review.
+                    @if($approver)
+                        This request is assigned to you, <strong>{{ $approver->name }}</strong>.
+                    @endif
                 </p>
                 
                 <table width="100%" cellpadding="0" cellspacing="0" role="presentation" style="background-color: #f1f5f9; border-radius: 8px; margin-bottom: 32px;">
                     <tr>
                         <td style="padding: 20px;">
                             <p style="margin: 0 0 10px 0; color: #334155; font-size: 15px;"><strong>Department:</strong> {{ $requisition->department }}</p>
-                            <p style="margin: 0 0 10px 0; color: #334155; font-size: 15px;"><strong>Total Cost:</strong> {{ $requisition->currency === 'USD' ? '$' : 'Rp' }}{{ number_format($requisition->total_price, 2) }}</p>
+                            <p style="margin: 0 0 10px 0; color: #334155; font-size: 15px;"><strong>Approval Stage:</strong> {{ $requisition->approval_stage }}</p>
+                            <p style="margin: 0 0 10px 0; color: #334155; font-size: 15px;"><strong>Total Cost:</strong> {{ $requisition->currency === 'USD' ? '$' : 'Rp' }}{{ number_format((float) $requisition->total_price, 2) }}</p>
                             <p style="margin: 0; color: #334155; font-size: 15px;"><strong>Justification:</strong> {{ $requisition->justification }}</p>
                         </td>
                     </tr>

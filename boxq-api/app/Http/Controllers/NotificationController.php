@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Resources\NotificationResource;
 use App\Models\Notification;
 use Illuminate\Http\Request;
 
@@ -9,20 +10,34 @@ class NotificationController extends Controller
 {
     public function index(Request $request)
     {
-        $notifications = Notification::where('user_id', $request->user()->id)
+        $notifications = Notification::query()
+            ->where('user_id', (string) $request->user()->getKey())
             ->orderBy('created_at', 'desc')
-            ->take(20)
+            ->take((int) config('boxq.notifications.max_per_user'))
             ->get();
 
-        return response()->json($notifications);
+        return NotificationResource::collection($notifications)->resolve();
     }
 
     public function markAsRead(Request $request)
     {
-        Notification::where('user_id', $request->user()->id)
-            ->where('is_read', false)
-            ->update(['is_read' => true]);
+        $validated = $request->validate([
+            'id' => ['nullable', 'string'],
+        ]);
 
-        return response()->json(['message' => 'Marked as read']);
+        $query = Notification::query()
+            ->where('user_id', (string) $request->user()->getKey())
+            ->where('is_read', false);
+
+        if (! empty($validated['id'])) {
+            $query->where('_id', $validated['id']);
+        }
+
+        $updated = $query->update(['is_read' => true]);
+
+        return response()->json([
+            'message' => 'Notifications marked as read.',
+            'updated' => $updated,
+        ]);
     }
 }

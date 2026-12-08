@@ -15,6 +15,11 @@ class Product extends Model
         'description',
         'category',
         'price',
-        'is_active'
+        'is_active',
+    ];
+
+    protected $casts = [
+        'price' => 'float',
+        'is_active' => 'boolean',
     ];
 }

@@ -35,7 +35,12 @@ const fetchOrders = async (page = 1) => {
     try {
         const response = await api.get('/vendor-portal/orders', { params: { page, search: searchQuery.value } });
         orders.value = response.data.data;
-        pagination.value = { current_page: response.data.current_page, last_page: response.data.last_page, total: response.data.total };
+        const meta = response.data.meta || response.data;
+        pagination.value = {
+            current_page: meta.current_page ?? 1,
+            last_page: meta.last_page ?? 1,
+            total: meta.total ?? orders.value.length
+        };
     } catch (error) {
         toast.error("Failed to load orders.");
     } finally {

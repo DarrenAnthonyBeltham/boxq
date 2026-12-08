@@ -2,76 +2,69 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\Profile\UpdatePasswordRequest;
+use App\Http\Requests\Profile\UpdatePreferencesRequest;
+use App\Http\Requests\Profile\UploadAvatarRequest;
+use App\Http\Resources\UserResource;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 
 class ProfileController extends Controller
 {
-    public function updatePassword(Request $request)
+    public function updatePassword(UpdatePasswordRequest $request): JsonResponse
     {
-        $validated = $request->validate([
-            'current_password' => 'required|string',
-            'new_password' => 'required|string|min:8|confirmed',
-        ]);
-
         $user = $request->user();
 
-        if (!Hash::check($validated['current_password'], $user->password)) {
-            return response()->json([
-                'errors' => ['current_password' => ['The provided current password does not match our records.']]
-            ], 422);
-        }
-
-        $user->password = Hash::make($validated['new_password']);
-        $user->save();
-
-        return response()->json(['message' => 'Password updated successfully']);
-    }
-
-    public function uploadAvatar(Request $request)
-    {
-        $request->validate([
-            'avatar' => 'required|image|mimes:jpeg,png,jpg,gif|max:2048',
-        ]);
-
-        $user = $request->user();
-
-        if ($request->hasFile('avatar')) {
-            if ($user->avatar) {
-                $oldPath = str_replace('/storage/', 'public/', $user->avatar);
-                Storage::delete($oldPath);
-            }
-
-            $path = $request->file('avatar')->store('avatars', 'public');
-            
-            $user->avatar = '/storage/' . $path;
-            $user->save();
-
-            return response()->json([
-                'message' => 'Avatar updated successfully',
-                'user' => $user
+        if (! Hash::check($request->validated('current_password'), (string) $user->password)) {
+            throw ValidationException::withMessages([
+                'current_password' => ['The provided current password does not match our records.'],
             ]);
         }
 
-        return response()->json(['message' => 'No image uploaded'], 400);
+        $user->password = $request->validated('new_password');
+        $user->save();
+
+        $user->tokens()->delete();
+
+        return response()->json(['message' => 'Password updated successfully. Please sign in again.']);
     }
 
-    public function updatePreferences(Request $request)
+    public function uploadAvatar(UploadAvatarRequest $request): JsonResponse
     {
-        $validated = $request->validate([
-            'preferences' => 'required|array',
-            'preferences.email_on_status' => 'required|boolean',
-            'preferences.email_on_new' => 'required|boolean',
-        ]);
-
         $user = $request->user();
-        $user->preferences = $validated['preferences'];
+
+        if ($user->avatar) {
+            Storage::disk('public')->delete(str_replace('/storage/', '', $user->avatar));
+        }
+
+        $path = $request->file('avatar')->store('avatars', 'public');
+
+        $user->avatar = '/storage/'.$path;
+        $user->save();
+
+        return response()->json([
+            'message' => 'Avatar updated successfully',
+            'user' => new UserResource($user),
+        ]);
+    }
+
+    public function updatePreferences(UpdatePreferencesRequest $request): JsonResponse
+    {
+        $user = $request->user();
+        $preferences = $user->preferences ?? [];
+
+        $user->preferences = array_merge($preferences, [
+            'email_on_status' => (bool) $request->validated('preferences.email_on_status'),
+            'email_on_new' => (bool) $request->validated('preferences.email_on_new'),
+        ]);
         $user->save();
 
         return response()->json([
             'message' => 'Preferences updated successfully',
-            'user' => $user
+            'user' => new UserResource($user),
         ]);
     }
 }

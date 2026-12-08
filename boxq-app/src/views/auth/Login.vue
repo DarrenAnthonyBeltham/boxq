@@ -3,9 +3,11 @@ import { reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import axios from 'axios';
 import api from '../../services/api';
+import { useAuthStore } from '../../stores/auth';
 import AuthLayout from '../../layouts/AuthLayout.vue';
 
 const router = useRouter();
+const authStore = useAuthStore();
 const form = reactive({
     email: '',
     password: ''
@@ -16,10 +18,9 @@ const handleLogin = async () => {
     try {
         errorMessage.value = '';
         const response = await api.post('/login', form);
-        
-        localStorage.setItem('token', response.data.token);
-        localStorage.setItem('user', JSON.stringify(response.data.user));
-        
+
+        authStore.setAuth(response.data.user, response.data.token);
+
         router.push('/');
     } catch (error) {
         if (axios.isAxiosError(error) && error.response) {

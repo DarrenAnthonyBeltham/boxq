@@ -59,11 +59,12 @@ const fetchRequisitions = async (page = 1) => {
         });
         
         requisitions.value = response.data.data;
+        const meta = response.data.meta || response.data;
         pagination.value = {
-            current_page: response.data.current_page,
-            last_page: response.data.last_page,
-            total: response.data.total,
-            per_page: response.data.per_page
+            current_page: meta.current_page ?? 1,
+            last_page: meta.last_page ?? 1,
+            total: meta.total ?? requisitions.value.length,
+            per_page: meta.per_page ?? 15
         };
     } catch (error) {
         toast.error("Failed to load requisitions.");

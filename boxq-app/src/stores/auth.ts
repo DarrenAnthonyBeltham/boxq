@@ -60,7 +60,7 @@ export const useAuthStore = defineStore('auth', {
                 this.user = response.data;
                 localStorage.setItem('user', JSON.stringify(response.data));
                 return true;
-            } catch (error) {
+            } catch {
                 this.clearAuth();
                 return false;
             }

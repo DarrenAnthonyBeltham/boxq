@@ -2,55 +2,46 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\Budget\StoreBudgetRequest;
+use App\Http\Resources\BudgetResource;
 use App\Models\Budget;
-use App\Models\Requisition;
+use App\Services\BudgetService;
 use Illuminate\Http\Request;
-use Carbon\Carbon;
 
 class BudgetController extends Controller
 {
+    public function __construct(private readonly BudgetService $budgets)
+    {
+    }
+
     public function index(Request $request)
     {
-        if ($request->user()->role !== 'admin') {
-            return response()->json(['message' => 'Unauthorized'], 403);
-        }
-        return response()->json(Budget::all());
+        $this->authorize('viewAny', Budget::class);
+
+        return BudgetResource::collection(
+            Budget::query()->orderBy('department')->get()
+        )->resolve();
     }
 
     public function current(Request $request)
     {
-        $department = $request->user()->department;
-        $budget = Budget::where('department', $department)->first();
-        $limit = $budget ? $budget->monthly_limit : 0;
+        $user = $request->user();
+        $department = (string) $request->input('department', $user->department);
 
-        $spent = Requisition::where('department', $department)
-            ->whereIn('status', ['Approved', 'PO Created', 'Received', 'Paid'])
-            ->where('created_at', '>=', Carbon::now()->startOfMonth())
-            ->sum('total_price');
-
-        return response()->json([
-            'limit' => $limit,
-            'spent' => $spent,
-            'remaining' => max(0, $limit - $spent)
-        ]);
-    }
-
-    public function store(Request $request)
-    {
-        if ($request->user()->role !== 'admin') {
-            return response()->json(['message' => 'Unauthorized'], 403);
+        if ($department !== $user->department && ! $user->isAdmin() && ! $user->isFinance()) {
+            return response()->json(['message' => 'You may only view your own department budget.'], 403);
         }
 
-        $validated = $request->validate([
-            'department' => 'required|string',
-            'monthly_limit' => 'required|numeric|min:0'
-        ]);
+        return response()->json($this->budgets->snapshot($department));
+    }
 
+    public function store(StoreBudgetRequest $request): BudgetResource
+    {
         $budget = Budget::updateOrCreate(
-            ['department' => $validated['department']],
-            ['monthly_limit' => $validated['monthly_limit']]
+            ['department' => $request->validated('department')],
+            ['monthly_limit' => (float) $request->validated('monthly_limit')]
         );
 
-        return response()->json($budget);
+        return new BudgetResource($budget);
     }
 }

@@ -16,7 +16,7 @@ interface AuditLog {
     created_at: string; 
     ip_address?: string;
 }
-interface Vendor { _id?: string; id?: string | number; name: string; email: string; address?: string; tax_id?: string; terms?: string; }
+interface Vendor { _id?: string; id?: string | number; name: string; email: string; address?: string; tax_id?: string; terms?: string; payment_terms?: string; }
 interface Requisition {
     id: number; _id?: string; user_id: string; requester: string; department: string; justification: string;
     items: RequisitionItem[]; subtotal: number; has_tax: boolean; tax_amount: number; total_price: number;
@@ -105,7 +105,7 @@ const fetchVendors = async () => {
 const fetchRequisition = async () => {
     try {
         const response = await api.get(`/requisitions/${route.params.id}`);
-        requisition.value = response.data;
+        requisition.value = response.data.data || response.data;
         const targetAmount = requisition.value?.currency === 'IDR' 
             ? (requisition.value?.invoice_amount || requisition.value?.total_price || 0) 
             : ((requisition.value?.invoice_amount || requisition.value?.total_price || 0) * (requisition.value?.exchange_rate || 1));
@@ -143,11 +143,12 @@ const assignVendorAndCreatePo = async () => {
     isProcessing.value = true;
     try {
         await api.post(`/requisitions/${route.params.id}/assign-vendor`, {
+            vendor_id: String(vendor._id || vendor.id || ''),
             vendor_account_name: vendor.name,
             vendor_email: vendor.email,
             vendor_address: vendor.address,
             vendor_tax_id: vendor.tax_id,
-            vendor_payment_terms: vendor.terms
+            vendor_payment_terms: vendor.payment_terms || vendor.terms
         });
         toast.success("Vendor assigned and PO generated successfully!");
         await fetchRequisition();
@@ -323,10 +324,28 @@ const handleInvoiceSelect = async (event: Event) => {
             headers: { 'Content-Type': 'multipart/form-data' }
         });
 
-        if (response.data.amount) invoiceAmountInput.value = response.data.amount;
-        if (response.data.vendor_name) accountNameInput.value = response.data.vendor_name;
+        let ocrData = response.data;
 
-        toast.success("AI extraction successful!");
+        if (ocrData?.status === 'processing' && ocrData?.job_id) {
+            const maxAttempts = 15;
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                await new Promise(resolve => setTimeout(resolve, 1500));
+                const pollResponse = await api.post('/ocr/poll-invoice', { job_id: ocrData.job_id });
+                if (pollResponse.data?.status === 'done') {
+                    ocrData = pollResponse.data;
+                    break;
+                }
+            }
+        }
+
+        if (ocrData?.amount) invoiceAmountInput.value = ocrData.amount;
+        if (ocrData?.vendor_name) accountNameInput.value = ocrData.vendor_name;
+
+        if (ocrData?.amount || ocrData?.vendor_name) {
+            toast.success("AI extraction successful!");
+        } else {
+            toast.info("AI scan finished without clear fields. Please verify details manually.");
+        }
     } catch (error) {
         toast.warning("AI couldn't read this document. Please enter details manually.");
     } finally {

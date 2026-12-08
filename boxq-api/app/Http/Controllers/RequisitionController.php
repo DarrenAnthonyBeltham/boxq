@@ -2,821 +2,597 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\Requisition\AssignVendorRequest;
+use App\Http\Requests\Requisition\IndexRequisitionRequest;
+use App\Http\Requests\Requisition\StoreRequisitionRequest;
+use App\Http\Requests\Requisition\UpdateRequisitionRequest;
+use App\Http\Requests\Requisition\UpdateRequisitionStatusRequest;
+use App\Http\Requests\Requisition\UploadInvoiceRequest;
+use App\Http\Resources\PurchaseOrderResource;
+use App\Http\Resources\RequisitionResource;
+use App\Mail\PurchaseOrderMail;
+use App\Models\AuditLog;
+use App\Models\Notification;
+use App\Models\PurchaseOrder;
 use App\Models\Requisition;
 use App\Models\User;
-use App\Models\Budget;
-use App\Models\Notification;
-use App\Models\AuditLog;
-use Illuminate\Http\Request;
-use Illuminate\Support\Str;
-use Illuminate\Support\Facades\Mail;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Storage;
-use App\Mail\ManagerApprovalEmail;
+use App\Models\Vendor;
+use App\Services\BudgetService;
+use App\Services\PaymentService;
+use App\Services\PurchaseOrderService;
+use App\Services\RequisitionCalculator;
+use App\Services\RequisitionNotifier;
+use App\Services\RequisitionWorkflowService;
 use Barryvdh\DomPDF\Facade\Pdf;
-use Carbon\Carbon;
+use DomainException;
+use Illuminate\Filesystem\FilesystemAdapter;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Storage;
 
 class RequisitionController extends Controller
 {
-    private function logActivity($requisitionId, $user, $action, $ipAddress, $changes = null)
-    {
-        AuditLog::create([
-            'requisition_id' => (string) $requisitionId,
-            'user_id' => $user->id,
-            'user_name' => $user->name,
-            'ip_address' => $ipAddress,
-            'action' => $action,
-            'changes' => $changes
-        ]);
+    public function __construct(
+        private readonly RequisitionCalculator $calculator,
+        private readonly BudgetService $budgets,
+        private readonly RequisitionWorkflowService $workflow,
+        private readonly RequisitionNotifier $notifier,
+        private readonly PurchaseOrderService $purchaseOrders,
+        private readonly PaymentService $payments
+    ) {
     }
 
-    public function index(Request $request)
+    public function index(IndexRequisitionRequest $request)
     {
+        $this->authorize('viewAny', Requisition::class);
+
         $user = $request->user();
         $query = Requisition::query();
 
-        if ($user->role === 'finance') {
-            $query->where(function ($q) use ($user) {
-                $q->where('user_id', $user->id)
-                  ->orWhere(function ($subQ) {
-                      $subQ->where('approval_stage', 'Finance Director')
-                           ->orWhereIn('status', ['Approved', 'PO Created', 'Received', 'Processing Payment', 'Partially Paid', 'Paid', 'Payment Failed', 'Reconciled']);
-                  });
-            });
-        } elseif ($user->role === 'manager') {
-            $nowStr = Carbon::now()->format('Y-m-d');
-            $delegators = User::where('delegated_to_id', $user->id)
-                              ->whereNotNull('delegation_start')
-                              ->where('delegation_start', '<=', $nowStr)
-                              ->where('delegation_end', '>=', $nowStr)
-                              ->pluck('department')
-                              ->toArray();
+        if ($user->isAdmin() || $user->isFinance()) {
+            // Full visibility.
+        } elseif ($user->isManager()) {
+            $departments = array_values(array_unique(array_merge(
+                [$user->department],
+                $user->delegatedDepartments()
+            )));
 
-            $departments = array_unique(array_merge([$user->department], $delegators));
-
-            $query->where(function ($q) use ($departments, $user) {
-                $q->where(function ($subQ) use ($departments) {
-                    $subQ->whereIn('department', $departments)
-                         ->where('status', '!=', 'Draft');
-                })->orWhere('user_id', $user->id);
+            $query->where(function ($builder) use ($departments, $user) {
+                $builder->where(function ($inner) use ($departments) {
+                    $inner->whereIn('department', $departments)
+                        ->where('status', '!=', Requisition::STATUS_DRAFT);
+                })->orWhere('user_id', (string) $user->getKey());
             });
-        } elseif ($user->role !== 'admin') {
-            $query->where('user_id', $user->id);
+        } else {
+            $query->where('user_id', (string) $user->getKey());
         }
 
         if ($request->filled('search')) {
-            $searchTerm = $request->search;
-            $query->where(function($q) use ($searchTerm) {
-                $q->where('requester', 'like', "%{$searchTerm}%")
-                  ->orWhere('department', 'like', "%{$searchTerm}%")
-                  ->orWhere('justification', 'like', "%{$searchTerm}%");
+            $search = (string) $request->input('search');
+            $query->where(function ($builder) use ($search) {
+                $builder->where('requester', 'like', "%{$search}%")
+                    ->orWhere('department', 'like', "%{$search}%")
+                    ->orWhere('justification', 'like', "%{$search}%");
             });
         }
 
         if ($request->filled('status')) {
-            $query->where('status', $request->status);
+            $query->where('status', $request->input('status'));
         }
 
-        $requisitions = $query->orderBy('created_at', 'desc')->paginate(15);
+        if ($request->filled('department')) {
+            $query->where('department', $request->input('department'));
+        }
 
-        $requisitions->getCollection()->transform(function ($req) {
-            if (is_string($req->items)) {
-                $req->items = json_decode($req->items, true);
-            }
-            if (is_string($req->cost_centers)) {
-                $req->cost_centers = json_decode($req->cost_centers, true);
-            }
-            return $req;
-        });
+        $perPage = min(
+            max((int) ($request->input('per_page') ?: config('boxq.pagination.per_page')), 1),
+            (int) config('boxq.pagination.max_per_page')
+        );
 
-        return response()->json($requisitions);
+        return RequisitionResource::collection(
+            $query->orderBy('created_at', 'desc')->paginate($perPage)
+        );
     }
 
-    public function store(Request $request)
+    public function store(StoreRequisitionRequest $request): JsonResponse
     {
         $user = $request->user();
-        $isDraft = $request->input('status') === 'Draft';
-
-        $validated = $request->validate([
-            'justification' => $isDraft ? 'nullable|string|max:1000' : 'required|string|min:10|max:1000',
-            'items' => 'required|array|min:1',
-            'items.*.name' => $isDraft ? 'nullable|string' : 'required|string',
-            'items.*.price' => $isDraft ? 'nullable|numeric|min:0' : 'required|numeric|min:0',
-            'items.*.qty' => $isDraft ? 'nullable|integer|min:1' : 'required|integer|min:1',
-            'currency' => 'required|string|in:USD,IDR',
-            'exchange_rate' => 'nullable|numeric',
-            'cost_centers' => 'required|array|min:1',
-            'cost_centers.*.department' => 'required|string',
-            'cost_centers.*.percentage' => 'required|numeric|min:1|max:100',
-            'attachment' => 'nullable|file|mimes:pdf,jpg,jpeg,png|max:5120',
-            'status' => 'required|string|in:Pending,Draft',
-            'has_tax' => 'nullable'
-        ]);
-
-        $safeJustification = strip_tags($validated['justification'] ?? '');
-
-        if ($validated['currency'] === 'USD' && (empty($validated['exchange_rate']) || $validated['exchange_rate'] <= 1)) {
-            $fxResponse = Http::get('https://api.exchangerate-api.com/v4/latest/USD');
-            $validated['exchange_rate'] = $fxResponse->successful() ? $fxResponse->json('rates.IDR') : 15500;
-        } else {
-            $validated['exchange_rate'] = $validated['exchange_rate'] ?? 1;
-        }
-
-        $hasTax = filter_var($request->input('has_tax', true), FILTER_VALIDATE_BOOLEAN);
-
-        $subtotal = collect($validated['items'])->sum(function ($item) {
-            return ($item['price'] ?? 0) * ($item['qty'] ?? 1);
-        });
-
-        $taxAmount = $hasTax ? ($subtotal * 0.11) : 0;
-        $totalPrice = $subtotal + $taxAmount;
-
-        $usdTotal = $validated['currency'] === 'IDR' ? ($totalPrice / $validated['exchange_rate']) : $totalPrice;
-        
+        $validated = $request->validated();
         $status = $validated['status'];
-        $approvalStage = null;
-        $approvalToken = null;
+        $hasTax = filter_var($validated['has_tax'] ?? true, FILTER_VALIDATE_BOOLEAN);
+        $calculation = $this->calculator->calculate($validated['items'], $hasTax, $validated['currency']);
+
         $isOverBudget = false;
 
-        if ($status === 'Pending') {
-            $budget = Budget::where('department', $user->department)->first();
-            
-            if ($budget) {
-                $currentSpent = Requisition::where('department', $user->department)
-                    ->whereIn('status', ['Approved', 'PO Created', 'Received', 'Processing Payment', 'Partially Paid', 'Paid', 'Reconciled'])
-                    ->where('created_at', '>=', Carbon::now()->startOfMonth())
-                    ->sum('total_price');
+        if ($status === Requisition::STATUS_PENDING) {
+            $budget = $this->budgets->check($user->department, $calculation['total_price_usd']);
 
-                if ($usdTotal > $budget->monthly_limit) {
-                    return response()->json(['error' => 'Hard Block: This single request exceeds your entire monthly budget.'], 422);
-                }
-
-                if (($currentSpent + $usdTotal) > $budget->monthly_limit) {
-                    $isOverBudget = true;
-                }
+            if ($budget['hard_block']) {
+                return response()->json([
+                    'message' => 'This request exceeds your entire monthly department budget.',
+                ], 422);
             }
 
-            if ($usdTotal < 500) {
-                $status = 'Approved';
-                $approvalStage = 'Completed';
-            } else {
-                $approvalStage = 'Manager';
-                $approvalToken = Str::random(32);
-            }
+            $isOverBudget = $budget['over_budget'];
         }
 
-        $attachmentPath = null;
-        if ($request->hasFile('attachment')) {
-            $attachmentPath = $request->file('attachment')->store('attachments');
-        }
+        $attachmentPath = $request->hasFile('attachment')
+            ? $request->file('attachment')->store('attachments', config('boxq.attachments.disk'))
+            : null;
 
         $requisition = Requisition::create([
-            'user_id' => $user->id,
+            'user_id' => (string) $user->getKey(),
             'requester' => $user->name,
             'department' => $user->department,
-            'justification' => $safeJustification,
+            'justification' => strip_tags((string) ($validated['justification'] ?? '')),
             'items' => $validated['items'],
-            'subtotal' => $subtotal,
+            'subtotal' => $calculation['subtotal'],
             'has_tax' => $hasTax,
-            'tax_amount' => $taxAmount,
-            'total_price' => $totalPrice,
+            'tax_amount' => $calculation['tax_amount'],
+            'total_price' => $calculation['total_price'],
+            'total_price_usd' => $calculation['total_price_usd'],
             'currency' => $validated['currency'],
-            'exchange_rate' => $validated['exchange_rate'],
-            'cost_centers' => $validated['cost_centers'],
+            'exchange_rate' => $calculation['exchange_rate'],
+            'cost_centers' => $validated['cost_centers'] ?? [],
             'status' => $status,
-            'approval_stage' => $approvalStage,
-            'approval_token' => $approvalToken,
+            'approval_stage' => null,
             'attachment' => $attachmentPath,
             'is_over_budget' => $isOverBudget,
-            'amount_paid' => 0
+            'amount_paid' => 0,
         ]);
 
-        $this->logActivity($requisition->id, $user, 'Created Requisition', $request->ip());
+        $this->logActivity($requisition, $user, 'Created Requisition', $request->ip());
 
-        if ($status !== 'Draft') {
-            $this->dispatchNewRequisitionNotifications($requisition, $user);
+        if ($status === Requisition::STATUS_PENDING) {
+            $this->workflow->initialize($requisition, $user);
         }
 
-        if ($approvalToken) {
-            Mail::to('darrenanthonybeltham@gmail.com')->queue(new ManagerApprovalEmail($requisition));
-        }
-
-        return response()->json($requisition, 201);
+        return response()->json(new RequisitionResource($requisition->fresh()), 201);
     }
 
-    private function dispatchNewRequisitionNotifications($requisition, $requester)
+    public function update(UpdateRequisitionRequest $request, Requisition $requisition): JsonResponse
     {
-        $admins = User::where('role', 'admin')->get();
-        foreach ($admins as $admin) {
-            Notification::create([
-                'user_id' => $admin->id,
-                'title' => 'New Requisition Created',
-                'message' => "{$requester->name} ({$requester->department}) requested {$requisition->currency} " . number_format($requisition->total_price),
-                'type' => 'info',
-                'link' => "/requisitions/{$requisition->id}",
-                'is_read' => false
-            ]);
+        $user = $request->user();
+        $validated = $request->validated();
+        $status = $validated['status'];
+        $oldStatus = $requisition->status;
+        $hasTax = filter_var($validated['has_tax'] ?? true, FILTER_VALIDATE_BOOLEAN);
+        $calculation = $this->calculator->calculate($validated['items'], $hasTax, $validated['currency']);
+
+        $isOverBudget = false;
+
+        if ($status === Requisition::STATUS_PENDING) {
+            $budget = $this->budgets->check($user->department, $calculation['total_price_usd']);
+
+            if ($budget['hard_block']) {
+                return response()->json([
+                    'message' => 'This request exceeds your entire monthly department budget.',
+                ], 422);
+            }
+
+            $isOverBudget = $budget['over_budget'];
         }
 
-        if ($requisition->approval_stage === 'Manager') {
-            $managers = User::where('role', 'manager')->where('department', $requester->department)->get();
-            foreach ($managers as $manager) {
+        if ($request->hasFile('attachment')) {
+            if ($requisition->attachment) {
+                Storage::disk(config('boxq.attachments.disk'))->delete($requisition->attachment);
+            }
+
+            $requisition->attachment = $request->file('attachment')->store(
+                'attachments',
+                config('boxq.attachments.disk')
+            );
+        }
+
+        $requisition->justification = strip_tags((string) ($validated['justification'] ?? ''));
+        $requisition->items = $validated['items'];
+        $requisition->subtotal = $calculation['subtotal'];
+        $requisition->has_tax = $hasTax;
+        $requisition->tax_amount = $calculation['tax_amount'];
+        $requisition->total_price = $calculation['total_price'];
+        $requisition->total_price_usd = $calculation['total_price_usd'];
+        $requisition->currency = $validated['currency'];
+        $requisition->exchange_rate = $calculation['exchange_rate'];
+        $requisition->cost_centers = $validated['cost_centers'] ?? [];
+        $requisition->status = $status;
+        $requisition->is_over_budget = $isOverBudget;
+
+        if ($status === Requisition::STATUS_DRAFT) {
+            $requisition->approval_stage = null;
+            $this->workflow->clearToken($requisition);
+        }
+
+        $requisition->save();
+
+        $this->logActivity($requisition, $user, 'Updated Requisition', $request->ip());
+
+        if ($status === Requisition::STATUS_PENDING && $oldStatus === Requisition::STATUS_DRAFT) {
+            $this->workflow->initialize($requisition, $user);
+        }
+
+        return response()->json(new RequisitionResource($requisition->fresh()));
+    }
+
+    public function show(Requisition $requisition): RequisitionResource
+    {
+        $this->authorize('view', $requisition);
+
+        return new RequisitionResource($requisition);
+    }
+
+    public function updateStatus(UpdateRequisitionStatusRequest $request, Requisition $requisition): JsonResponse
+    {
+        $user = $request->user();
+        $status = $request->validated('status');
+        $reason = strip_tags((string) ($request->validated('reason') ?? ''));
+        $note = strip_tags((string) ($request->validated('note') ?? ''));
+
+        try {
+            if ($status === Requisition::STATUS_APPROVED) {
+                $this->authorize('approve', $requisition);
+                $this->workflow->approve($requisition, $user, $reason ?: null);
+                $this->logActivity($requisition, $user, 'Approved Request', $request->ip());
+            } elseif ($status === Requisition::STATUS_REJECTED) {
+                $this->authorize('reject', $requisition);
+                $this->workflow->reject($requisition, $user, $reason ?: null);
+                $this->logActivity($requisition, $user, 'Rejected Request', $request->ip());
+            } elseif ($status === Requisition::STATUS_PROCESSING_PAYMENT) {
+                $this->authorize('pay', $requisition);
+                $this->payments->initiate(
+                    $requisition,
+                    $user,
+                    (float) $request->validated('payment_amount'),
+                    $note ?: ($reason ?: null)
+                );
+                $this->logActivity($requisition, $user, 'Initiated Payment', $request->ip());
+            } elseif ($status === Requisition::STATUS_RECONCILED) {
+                $this->authorize('updateStatus', $requisition);
+
+                if ($requisition->status !== Requisition::STATUS_PAID) {
+                    return response()->json(['message' => 'Only paid requisitions can be reconciled.'], 422);
+                }
+
+                $requisition->status = Requisition::STATUS_RECONCILED;
+                $requisition->reconciled_by = $user->name;
+                $requisition->reconciled_at = now();
+                $requisition->save();
+
+                $this->notifier->reconciled($requisition);
+                $this->logActivity($requisition, $user, 'Reconciled Request', $request->ip());
+            } elseif ($status === Requisition::STATUS_CANCELLED) {
+                $this->authorize('cancel', $requisition);
+
+                $requisition->status = Requisition::STATUS_CANCELLED;
+                $requisition->cancelled_by = $user->name;
+                $requisition->cancelled_at = now();
+                $this->workflow->clearToken($requisition);
+                $requisition->save();
+
                 Notification::create([
-                    'user_id' => $manager->id,
-                    'title' => 'Action Required: Manager Approval',
-                    'message' => "A request from {$requester->name} requires your review.",
+                    'user_id' => (string) $requisition->user_id,
+                    'title' => 'Requisition Cancelled',
+                    'message' => 'This requisition was cancelled by '.$user->name.'.',
                     'type' => 'warning',
-                    'link' => "/requisitions/{$requisition->id}",
-                    'is_read' => false
+                    'link' => '/requisition/'.$requisition->getKey(),
+                    'is_read' => false,
                 ]);
+
+                $this->logActivity($requisition, $user, 'Cancelled Requisition', $request->ip());
             }
-        } 
-        elseif ($requisition->status === 'Approved') {
-            $financeUsers = User::where('role', 'finance')->get();
-            foreach ($financeUsers as $finance) {
-                Notification::create([
-                    'user_id' => $finance->id,
-                    'title' => 'Auto-Approved Request',
-                    'message' => "A request from {$requester->department} was auto-approved and needs PO processing.",
-                    'type' => 'success',
-                    'link' => "/requisitions/{$requisition->id}",
-                    'is_read' => false
-                ]);
-            }
+        } catch (DomainException $exception) {
+            return response()->json(['message' => $exception->getMessage()], 422);
         }
+
+        return response()->json(new RequisitionResource($requisition->fresh()));
     }
 
-    public function downloadPoPdf($id)
+    public function emailApproval(Request $request, string $id)
     {
-        $requisition = Requisition::findOrFail($id);
+        $requisition = Requisition::query()->find($id);
+        $token = (string) $request->query('token');
+        $action = (string) $request->query('action');
 
-        if ($requisition->items && is_string($requisition->items)) {
-            $requisition->items = json_decode($requisition->items, true);
+        $error = $this->validateApprovalToken($requisition, $token, $action);
+
+        if ($error !== null) {
+            return response()->view('emails.approval-result', [
+                'success' => false,
+                'message' => $error,
+            ], 422);
         }
+
+        return response()->view('emails.approval-confirm', [
+            'requisition' => $requisition,
+            'token' => $token,
+            'action' => $action,
+        ]);
+    }
+
+    public function emailApprovalAction(Request $request, string $id)
+    {
+        $requisition = Requisition::query()->find($id);
+        $token = (string) $request->input('token');
+        $action = (string) $request->input('action');
+
+        $error = $this->validateApprovalToken($requisition, $token, $action);
+
+        if ($error !== null) {
+            return response()->view('emails.approval-result', [
+                'success' => false,
+                'message' => $error,
+            ], 422);
+        }
+
+        try {
+            if ($action === 'approve') {
+                $this->workflow->approve($requisition, null, $request->input('reason'));
+            } else {
+                $this->workflow->reject($requisition, null, (string) $request->input('reason'));
+            }
+        } catch (DomainException $exception) {
+            return response()->view('emails.approval-result', [
+                'success' => false,
+                'message' => $exception->getMessage(),
+            ], 422);
+        }
+
+        AuditLog::create([
+            'requisition_id' => (string) $requisition->getKey(),
+            'user_id' => 'system',
+            'user_name' => 'Email Approver',
+            'ip_address' => $request->ip(),
+            'action' => $action === 'approve' ? 'Approved Request via Email' : 'Rejected Request via Email',
+        ]);
+
+        return response()->view('emails.approval-result', [
+            'success' => true,
+            'message' => $action === 'approve'
+                ? 'The requisition has been approved successfully.'
+                : 'The requisition has been rejected.',
+        ]);
+    }
+
+    public function downloadPoPdf(Requisition $requisition)
+    {
+        $this->authorize('view', $requisition);
+
+        $purchaseOrder = PurchaseOrder::query()->where('requisition_id', (string) $requisition->getKey())->first();
+        /** @var FilesystemAdapter $disk */
+        $disk = Storage::disk(config('boxq.attachments.disk'));
+
+        if ($purchaseOrder?->pdf_path && $disk->exists($purchaseOrder->pdf_path)) {
+            return $disk->download($purchaseOrder->pdf_path, $purchaseOrder->po_number.'.pdf');
+        }
+
+        $poNumber = $purchaseOrder?->po_number ?? 'PO-'.strtoupper(substr((string) $requisition->getKey(), -8));
 
         $po = (object) [
-            'po_number' => 'PO-' . strtoupper(substr($requisition->id, -8)),
+            'po_number' => $poNumber,
             'created_at' => $requisition->created_at,
-            'total_amount' => $requisition->total_price,
+            'total_amount' => (float) $requisition->total_price,
         ];
 
         $vendor = (object) [
-            'name' => $requisition->vendor_account_name ?? 'N/A',
-            'address' => $requisition->vendor_address ?? 'N/A',
-            'email' => $requisition->vendor_email ?? 'N/A',
-            'tax_id' => $requisition->vendor_tax_id ?? 'N/A',
-            'payment_terms' => $requisition->vendor_payment_terms ?? 'N/A',
+            'name' => $requisition->vendor_account_name ?: 'N/A',
+            'address' => $requisition->vendor_address ?: 'N/A',
+            'email' => $requisition->vendor_email ?: 'N/A',
+            'tax_id' => $requisition->vendor_tax_id ?: 'N/A',
+            'payment_terms' => $requisition->vendor_payment_terms ?: 'N/A',
         ];
 
         $pdf = Pdf::loadView('pdf.po', compact('requisition', 'po', 'vendor'));
-        
-        $filename = $po->po_number . '.pdf';
 
         return response()->streamDownload(function () use ($pdf) {
             echo $pdf->output();
-        }, $filename, [
-            'Content-Type' => 'application/pdf',
-        ]);
+        }, $poNumber.'.pdf', ['Content-Type' => 'application/pdf']);
     }
 
-    public function downloadFile(Request $request, $id, $type)
+    public function downloadFile(Request $request, Requisition $requisition, string $type)
     {
-        $user = $request->user();
-        $requisition = Requisition::findOrFail($id);
+        $this->authorize('downloadFile', $requisition);
 
-        if (!in_array($user->role, ['admin', 'finance']) && $requisition->user_id !== $user->id) {
-            if (!($user->role === 'manager' && $requisition->department === $user->department)) {
-                return response()->json(['message' => 'Unauthorized to view this file.'], 403);
-            }
+        if (! in_array($type, ['request', 'invoice'], true)) {
+            return response()->json(['message' => 'Unknown file type.'], 404);
+        }
+
+        if ($type === 'request' && $request->user()->isVendor()) {
+            return response()->json(['message' => 'You do not have permission to download this file.'], 403);
         }
 
         $path = $type === 'invoice' ? $requisition->invoice_attachment : $requisition->attachment;
 
-        if (!$path || !Storage::exists($path)) {
-            if (Storage::disk('public')->exists($path)) {
-                return response()->download(storage_path('app/public/' . $path));
-            }
-            return response()->json(['message' => 'File not found on server.'], 404);
+        if (! $path) {
+            return response()->json(['message' => 'File not found.'], 404);
         }
 
-        return Storage::download($path);
+        /** @var FilesystemAdapter $disk */
+        $disk = Storage::disk(config('boxq.attachments.disk'));
+
+        if (! $disk->exists($path)) {
+            return response()->json(['message' => 'File not found.'], 404);
+        }
+
+        return $disk->download($path);
     }
 
-    public function sendPoToVendor(Request $request, $id)
+    public function sendPoToVendor(Request $request, Requisition $requisition): JsonResponse
     {
-        $user = $request->user();
-        if (!in_array($user->role, ['finance', 'admin'])) {
-            return response()->json(['message' => 'Unauthorized'], 403);
-        }
+        $this->authorize('sendPurchaseOrder', $requisition);
 
-        $requisition = Requisition::findOrFail($id);
-
-        if (empty($requisition->vendor_email)) {
+        if (! $requisition->vendor_email) {
             return response()->json(['message' => 'Vendor email is missing from this requisition.'], 422);
         }
 
-        if ($requisition->items && is_string($requisition->items)) {
-            $requisition->items = json_decode($requisition->items, true);
+        $purchaseOrder = PurchaseOrder::query()->where('requisition_id', (string) $requisition->getKey())->first();
+
+        if (! $purchaseOrder) {
+            return response()->json(['message' => 'Generate a purchase order before emailing the vendor.'], 422);
         }
 
-        $po = (object) [
-            'po_number' => 'PO-' . strtoupper(substr($requisition->id, -8)),
-            'created_at' => $requisition->created_at,
-            'total_amount' => $requisition->total_price,
-        ];
+        $vendor = Vendor::query()->find($purchaseOrder->vendor_id)
+            ?? Vendor::query()->where('email', $requisition->vendor_email)->first();
 
-        $vendor = (object) [
-            'name' => $requisition->vendor_account_name ?? 'Vendor',
-            'address' => $requisition->vendor_address ?? 'N/A',
-            'email' => $requisition->vendor_email,
-            'tax_id' => $requisition->vendor_tax_id ?? 'N/A',
-            'payment_terms' => $requisition->vendor_payment_terms ?? 'N/A',
-        ];
+        if (! $vendor) {
+            return response()->json(['message' => 'Vendor record not found.'], 422);
+        }
 
-        $pdf = Pdf::loadView('pdf.po', compact('requisition', 'po', 'vendor'));
-
-        Mail::send([], [], function ($message) use ($vendor, $pdf, $po) {
-            $message->to($vendor->email)
-                    ->subject('Purchase Order: ' . $po->po_number)
-                    ->html('<p>Dear ' . $vendor->name . ',</p><p>Please find attached our Purchase Order <strong>' . $po->po_number . '</strong>.</p><p>Best regards,<br>Procurement Department</p>')
-                    ->attachData($pdf->output(), $po->po_number . '.pdf', [
-                        'mime' => 'application/pdf',
-                    ]);
-        });
-
-        $this->logActivity($requisition->id, $user, 'Emailed PO to Vendor', $request->ip());
+        Mail::to($vendor->email)->queue(new PurchaseOrderMail($purchaseOrder, $requisition, $vendor));
 
         Notification::create([
-            'user_id' => $user->id,
+            'user_id' => (string) $request->user()->getKey(),
             'title' => 'PO Sent to Vendor',
-            'message' => 'Purchase Order successfully emailed to ' . $vendor->email,
+            'message' => 'Purchase Order emailed to '.$vendor->email,
             'type' => 'success',
-            'link' => '/requisitions/' . $requisition->id,
-            'is_read' => false
+            'link' => '/requisition/'.$requisition->getKey(),
+            'is_read' => false,
         ]);
+
+        $this->logActivity($requisition, $request->user(), 'Emailed PO to Vendor', $request->ip());
 
         return response()->json(['message' => 'PO sent successfully.']);
     }
 
-    public function update(Request $request, $id)
+    public function assignVendor(AssignVendorRequest $request, Requisition $requisition): JsonResponse
     {
-        $user = $request->user();
-        $requisition = Requisition::findOrFail($id);
+        $validated = $request->validated();
 
-        if ($requisition->user_id !== $user->id && !in_array($user->role, ['manager', 'admin'])) {
-            return response()->json(['message' => 'Unauthorized'], 403);
-        }
-
-        $isDraft = $request->input('status') === 'Draft';
-
-        $validated = $request->validate([
-            'justification' => $isDraft ? 'nullable|string|max:1000' : 'required|string|min:10|max:1000',
-            'items' => 'required|array|min:1',
-            'items.*.name' => $isDraft ? 'nullable|string' : 'required|string',
-            'items.*.price' => $isDraft ? 'nullable|numeric|min:0' : 'required|numeric|min:0',
-            'items.*.qty' => $isDraft ? 'nullable|integer|min:1' : 'required|integer|min:1',
-            'currency' => 'required|string|in:USD,IDR',
-            'exchange_rate' => 'nullable|numeric',
-            'cost_centers' => 'required|array|min:1',
-            'cost_centers.*.department' => 'required|string',
-            'cost_centers.*.percentage' => 'required|numeric|min:1|max:100',
-            'attachment' => 'nullable|file|mimes:pdf,jpg,jpeg,png|max:5120',
-            'status' => 'required|string|in:Pending,Draft',
-            'has_tax' => 'nullable'
-        ]);
-
-        $safeJustification = strip_tags($validated['justification'] ?? '');
-
-        if ($validated['currency'] === 'USD' && (empty($validated['exchange_rate']) || $validated['exchange_rate'] <= 1)) {
-            $fxResponse = Http::get('https://api.exchangerate-api.com/v4/latest/USD');
-            $validated['exchange_rate'] = $fxResponse->successful() ? $fxResponse->json('rates.IDR') : 15500;
+        if (! empty($validated['vendor_id'])) {
+            $vendor = Vendor::query()->findOrFail($validated['vendor_id']);
         } else {
-            $validated['exchange_rate'] = $validated['exchange_rate'] ?? 1;
+            $vendor = Vendor::query()->firstOrCreate(
+                ['email' => $validated['vendor_email']],
+                [
+                    'name' => $validated['vendor_account_name'],
+                    'tax_id' => $validated['vendor_tax_id'] ?? 'N/A',
+                    'payment_terms' => $validated['vendor_payment_terms'] ?? 'N/A',
+                    'address' => $validated['vendor_address'] ?? 'N/A',
+                    'is_active' => true,
+                ]
+            );
         }
 
-        $hasTax = filter_var($request->input('has_tax', true), FILTER_VALIDATE_BOOLEAN);
-
-        $subtotal = collect($validated['items'])->sum(function ($item) {
-            return ($item['price'] ?? 0) * ($item['qty'] ?? 1);
-        });
-
-        $taxAmount = $hasTax ? ($subtotal * 0.11) : 0;
-        $totalPrice = $subtotal + $taxAmount;
-
-        $usdTotal = $validated['currency'] === 'IDR' ? ($totalPrice / $validated['exchange_rate']) : $totalPrice;
-        
-        $status = $validated['status'];
-        $approvalStage = null;
-        $approvalToken = null;
-        $isOverBudget = false;
-
-        if ($status === 'Pending') {
-            $budget = Budget::where('department', $user->department)->first();
-            
-            if ($budget) {
-                $currentSpent = Requisition::where('department', $user->department)
-                    ->whereIn('status', ['Approved', 'PO Created', 'Received', 'Processing Payment', 'Partially Paid', 'Paid', 'Reconciled'])
-                    ->where('created_at', '>=', Carbon::now()->startOfMonth())
-                    ->sum('total_price');
-
-                if ($usdTotal > $budget->monthly_limit) {
-                    return response()->json(['error' => 'Hard Block: This single request exceeds your entire monthly budget.'], 422);
-                }
-
-                if (($currentSpent + $usdTotal) > $budget->monthly_limit) {
-                    $isOverBudget = true;
-                }
-            }
-
-            if ($usdTotal < 500) {
-                $status = 'Approved';
-                $approvalStage = 'Completed';
-            } else {
-                $approvalStage = 'Manager';
-                $approvalToken = Str::random(32);
-            }
+        try {
+            $purchaseOrder = $this->purchaseOrders->create($requisition, $vendor, $request->user());
+        } catch (DomainException $exception) {
+            return response()->json(['message' => $exception->getMessage()], 422);
         }
 
-        if ($request->hasFile('attachment')) {
-            $requisition->attachment = $request->file('attachment')->store('attachments');
+        $this->logActivity($requisition, $request->user(), 'Assigned Vendor & Generated PO', $request->ip(), [
+            'vendor' => ['old' => null, 'new' => $vendor->name],
+        ]);
+
+        return response()->json([
+            'message' => 'Vendor assigned and purchase order generated.',
+            'requisition' => new RequisitionResource($requisition->fresh()),
+            'purchase_order' => new PurchaseOrderResource($purchaseOrder),
+        ]);
+    }
+
+    public function uploadInvoice(UploadInvoiceRequest $request, Requisition $requisition): JsonResponse
+    {
+        if (! in_array($requisition->status, [
+            Requisition::STATUS_APPROVED,
+            Requisition::STATUS_PO_CREATED,
+            Requisition::STATUS_RECEIVED,
+            Requisition::STATUS_PARTIALLY_PAID,
+            Requisition::STATUS_PAYMENT_FAILED,
+        ], true)) {
+            return response()->json(['message' => 'An invoice cannot be attached in the current status.'], 422);
         }
 
-        $requisition->justification = $safeJustification;
-        $requisition->items = $validated['items'];
-        $requisition->subtotal = $subtotal;
-        $requisition->has_tax = $hasTax;
-        $requisition->tax_amount = $taxAmount;
-        $requisition->total_price = $totalPrice;
-        $requisition->currency = $validated['currency'];
-        $requisition->exchange_rate = $validated['exchange_rate'];
-        $requisition->cost_centers = $validated['cost_centers'];
-        $requisition->status = $status;
-        $requisition->approval_stage = $approvalStage;
-        $requisition->approval_token = $approvalToken;
-        $requisition->is_over_budget = $isOverBudget;
-
-        $dirty = $requisition->getDirty();
-        $changes = [];
-        foreach ($dirty as $field => $newValue) {
-            if (in_array($field, ['updated_at', 'approval_token'])) continue;
-            $changes[$field] = [
-                'old' => $requisition->getOriginal($field),
-                'new' => $newValue
-            ];
+        if ($requisition->invoice_attachment) {
+            Storage::disk(config('boxq.attachments.disk'))->delete($requisition->invoice_attachment);
         }
 
+        $requisition->invoice_attachment = $request->file('invoice')->store(
+            'invoices',
+            config('boxq.attachments.disk')
+        );
+        $requisition->invoice_amount = (float) $request->validated('invoice_amount');
+        $requisition->vendor_bank_code = $request->validated('vendor_bank_code');
+        $requisition->vendor_account_number = $request->validated('vendor_account_number');
+        $requisition->vendor_account_name = $request->validated('vendor_account_name');
         $requisition->save();
 
-        if (!empty($changes)) {
-            $this->logActivity($requisition->id, $user, 'Updated Requisition', $request->ip(), $changes);
-        }
+        $this->notifier->invoiceUploaded($requisition, (string) $request->user()->name);
+        $this->logActivity($requisition, $request->user(), 'Uploaded Invoice', $request->ip());
 
-        if ($status !== 'Draft' && $requisition->getOriginal('status') === 'Draft') {
-            $this->dispatchNewRequisitionNotifications($requisition, $user);
-        }
-
-        if ($approvalToken) {
-            Mail::to('darrenanthonybeltham@gmail.com')->queue(new ManagerApprovalEmail($requisition));
-        }
-
-        return response()->json($requisition);
+        return response()->json(new RequisitionResource($requisition->fresh()));
     }
 
-    public function show(Request $request, $id)
+    public function recall(Request $request, Requisition $requisition): JsonResponse
     {
-        $requisition = Requisition::findOrFail($id);
-        
-        if ($requisition->cost_centers && is_string($requisition->cost_centers)) {
-            $requisition->cost_centers = json_decode($requisition->cost_centers, true);
-        }
-        if ($requisition->items && is_string($requisition->items)) {
-            $requisition->items = json_decode($requisition->items, true);
-        }
+        $this->authorize('recall', $requisition);
 
-        return response()->json($requisition);
-    }
-
-    public function recall(Request $request, $id)
-    {
-        $user = $request->user();
-        $requisition = Requisition::findOrFail($id);
-
-        if ($requisition->user_id !== $user->id) {
-            return response()->json(['message' => 'Unauthorized. Only the requester can recall.'], 403);
-        }
-
-        if ($requisition->status !== 'Pending') {
-            return response()->json(['message' => 'Cannot recall a request that has already been processed or approved.'], 422);
-        }
-
-        $requisition->status = 'Draft';
+        $requisition->status = Requisition::STATUS_DRAFT;
         $requisition->approval_stage = null;
-        $requisition->approval_token = null;
+        $this->workflow->clearToken($requisition);
         $requisition->save();
 
-        $this->logActivity($requisition->id, $user, 'Recalled to Draft', $request->ip());
+        $this->logActivity($requisition, $request->user(), 'Recalled to Draft', $request->ip());
 
-        return response()->json($requisition);
+        return response()->json(new RequisitionResource($requisition->fresh()));
     }
 
-    public function updateStatus(Request $request, $id)
+    public function cancel(Request $request, Requisition $requisition): JsonResponse
     {
-        $user = $request->user();
-        
-        $validated = $request->validate([
-            'status' => 'required|string|in:Approved,Rejected,Processing Payment,Reconciled',
-            'reason' => 'nullable|string|max:1000',
-            'payment_amount' => 'nullable|numeric|min:1'
-        ]);
+        $this->authorize('cancel', $requisition);
 
-        $requisition = Requisition::findOrFail($id);
-
-        if (in_array($validated['status'], ['Approved', 'Rejected'])) {
-            $isAuthorized = false;
-            if ($user->role === 'admin') {
-                $isAuthorized = true;
-            } elseif ($user->role === 'manager' && $requisition->approval_stage === 'Manager') {
-                $isAuthorized = true;
-            } elseif ($user->role === 'finance' && $requisition->approval_stage === 'Finance Director') {
-                $isAuthorized = true;
-            }
-
-            if (!$isAuthorized) {
-                return response()->json(['message' => 'Unauthorized. You do not have permission for this stage.'], 403);
-            }
-        }
-        
-        $usdTotal = $requisition->currency === 'IDR' ? ($requisition->total_price / $requisition->exchange_rate) : $requisition->total_price;
-        $safeReason = strip_tags($validated['reason'] ?? '');
-        $ip = $request->ip();
-
-        if ($validated['status'] === 'Reconciled') {
-            if (!in_array($user->role, ['finance', 'admin'])) {
-                return response()->json(['message' => 'Unauthorized. Finance or Admin required.'], 403);
-            }
-            $requisition->status = 'Reconciled';
-            $requisition->reconciled_by = $user->name;
-            $requisition->reconciled_at = Carbon::now()->toIso8601String();
-            $requisition->save();
-
-            $this->logActivity($requisition->id, $user, 'Reconciled Request', $ip);
-
-            Notification::create([
-                'user_id' => $requisition->user_id,
-                'title' => 'Requisition Fully Reconciled',
-                'message' => 'Your request lifecycle is complete and reconciled.',
-                'type' => 'success',
-                'link' => '/requisitions/' . $requisition->id,
-                'is_read' => false
-            ]);
-
-            return response()->json($requisition);
-        }
-
-        if ($validated['status'] === 'Rejected') {
-            $requisition->status = 'Rejected';
-            $requisition->approval_stage = 'Rejected';
-            $requisition->approval_token = null;
-            $requisition->reason = $safeReason ?: 'Rejected by ' . $user->name;
-            $requisition->save();
-
-            $this->logActivity($requisition->id, $user, 'Rejected Request', $ip, ['reason' => $requisition->reason]);
-
-            Notification::create([
-                'user_id' => $requisition->user_id,
-                'title' => 'Requisition Rejected',
-                'message' => 'Your request was rejected by ' . $user->name,
-                'type' => 'danger',
-                'link' => '/requisitions/' . $requisition->id,
-                'is_read' => false
-            ]);
-
-            return response()->json($requisition);
-        }
-
-        if ($validated['status'] === 'Processing Payment') {
-            if (!in_array($user->role, ['finance', 'admin'])) {
-                return response()->json(['message' => 'Unauthorized'], 403);
-            }
-            if (empty($requisition->invoice_attachment) || empty($requisition->vendor_account_number)) {
-                return response()->json(['message' => 'Backend Security Block: Missing invoice or vendor bank details.'], 422);
-            }
-
-            $amountToPayIDR = (int) round($request->input('payment_amount'));
-
-            try {
-                DB::transaction(function () use ($requisition, $amountToPayIDR, $safeReason, $user, $ip) {
-                    $xenditSecretKey = env('XENDIT_SECRET_KEY');
-                    
-                    $response = Http::withBasicAuth($xenditSecretKey, '')
-                        ->post('https://api.xendit.co/disbursements', [
-                            'external_id' => 'req_' . $requisition->id . '_' . time(),
-                            'bank_code' => $requisition->vendor_bank_code,
-                            'account_holder_name' => $requisition->vendor_account_name,
-                            'account_number' => $requisition->vendor_account_number,
-                            'description' => 'Payment for Requisition: ' . Str::limit($requisition->justification, 50),
-                            'amount' => $amountToPayIDR
-                        ]);
-
-                    if ($response->failed()) {
-                        throw new \Exception('Payment Gateway Error: ' . $response->json('message', 'Failed to process payment with Xendit.'));
-                    }
-
-                    $xenditData = $response->json();
-                    $requisition->xendit_disbursement_id = $xenditData['id'] ?? null;
-                    $requisition->amount_paid = ($requisition->amount_paid ?? 0) + $amountToPayIDR;
-                    $requisition->status = 'Processing Payment';
-                    $requisition->paid_by = $user->name;
-                    $requisition->paid_at = Carbon::now()->toIso8601String();
-                    
-                    if (!empty($safeReason)) {
-                        $requisition->reason = $safeReason;
-                    }
-                    
-                    $requisition->save();
-
-                    $this->logActivity($requisition->id, $user, 'Initiated Payment', $ip, ['amount' => $amountToPayIDR]);
-
-                    Notification::create([
-                        'user_id' => $requisition->user_id,
-                        'title' => 'Payment Initiated',
-                        'message' => 'Funds are currently being transferred to the vendor.',
-                        'type' => 'info',
-                        'link' => '/requisitions/' . $requisition->id,
-                        'is_read' => false
-                    ]);
-                });
-            } catch (\Exception $e) {
-                return response()->json([
-                    'message' => $e->getMessage()
-                ], 422);
-            }
-
-            return response()->json($requisition);
-        }
-
-        if ($validated['status'] === 'Approved') {
-            $previousStage = $requisition->approval_stage;
-
-            if ($requisition->approval_stage === 'Manager') {
-                if ($usdTotal > 5000) {
-                    $requisition->approval_stage = 'VP';
-                    $requisition->approval_token = Str::random(32); 
-
-                    $admins = User::where('role', 'admin')->get();
-                    foreach ($admins as $admin) {
-                        Notification::create([
-                            'user_id' => $admin->id,
-                            'title' => 'VP Approval Required',
-                            'message' => "High-value request from {$requisition->department} requires Admin review.",
-                            'type' => 'warning',
-                            'link' => "/requisitions/{$requisition->id}",
-                            'is_read' => false
-                        ]);
-                    }
-
-                } else {
-                    $requisition->status = 'Approved';
-                    $requisition->approval_stage = 'Completed';
-                    $requisition->approval_token = null;
-                }
-            } 
-            elseif ($requisition->approval_stage === 'VP') {
-                $requisition->approval_stage = 'Finance Director';
-                $requisition->approval_token = Str::random(32);
-
-                $financeUsers = User::where('role', 'finance')->get();
-                foreach ($financeUsers as $finance) {
-                    Notification::create([
-                        'user_id' => $finance->id,
-                        'title' => 'Finance Director Approval Required',
-                        'message' => "High-value request requires final financial approval.",
-                        'type' => 'warning',
-                        'link' => "/requisitions/{$requisition->id}",
-                        'is_read' => false
-                    ]);
-                }
-
-            } 
-            elseif ($requisition->approval_stage === 'Finance Director') {
-                $requisition->status = 'Approved';
-                $requisition->approval_stage = 'Completed';
-                $requisition->approval_token = null;
-            }
-
-            if (!empty($safeReason)) {
-                $requisition->reason = $safeReason;
-            }
-
-            $requisition->save();
-
-            $this->logActivity($requisition->id, $user, 'Approved Request', $ip, ['stage' => $previousStage]);
-
-            if ($requisition->approval_stage === 'Completed') {
-                Notification::create([
-                    'user_id' => $requisition->user_id,
-                    'title' => 'Request Approved!',
-                    'message' => 'Your requisition has been fully approved.',
-                    'type' => 'success',
-                    'link' => '/requisitions/' . $requisition->id,
-                    'is_read' => false
-                ]);
-
-                $financeUsers = User::where('role', 'finance')->get();
-                foreach ($financeUsers as $finance) {
-                    Notification::create([
-                        'user_id' => $finance->id,
-                        'title' => 'Ready for Processing',
-                        'message' => "Request from {$requisition->department} is approved and needs PO/Payment.",
-                        'type' => 'info',
-                        'link' => "/requisitions/{$requisition->id}",
-                        'is_read' => false
-                    ]);
-                }
-            }
-
-            if ($requisition->approval_token) {
-                Mail::to('darrenanthonybeltham@gmail.com')->queue(new ManagerApprovalEmail($requisition));
-            }
-        }
-
-        return response()->json($requisition);
-    }
-
-    public function assignVendor(Request $request, $id)
-    {
-        $user = $request->user();
-        if (!in_array($user->role, ['finance', 'admin'])) {
-            return response()->json(['message' => 'Unauthorized'], 403);
-        }
-
-        $validated = $request->validate([
-            'vendor_account_name' => 'required|string',
-            'vendor_email' => 'required|email',
-            'vendor_address' => 'nullable|string',
-            'vendor_tax_id' => 'nullable|string',
-            'vendor_payment_terms' => 'nullable|string'
-        ]);
-
-        $requisition = Requisition::findOrFail($id);
-
-        if ($requisition->status !== 'Approved') {
-            return response()->json(['message' => 'Requisition must be Approved before assigning a vendor.'], 422);
-        }
-
-        $requisition->vendor_account_name = $validated['vendor_account_name'];
-        $requisition->vendor_email = $validated['vendor_email'];
-        $requisition->vendor_address = $validated['vendor_address'] ?? 'N/A';
-        $requisition->vendor_tax_id = $validated['vendor_tax_id'] ?? 'N/A';
-        $requisition->vendor_payment_terms = $validated['vendor_payment_terms'] ?? 'N/A';
-        $requisition->status = 'PO Created';
-        
+        $requisition->status = Requisition::STATUS_CANCELLED;
+        $requisition->cancelled_by = $request->user()->name;
+        $requisition->cancelled_at = now();
+        $this->workflow->clearToken($requisition);
         $requisition->save();
 
-        $this->logActivity($requisition->id, $user, 'Assigned Vendor & Generated PO', $request->ip(), [
-            'vendor_assigned' => ['old' => 'None', 'new' => $validated['vendor_account_name']]
+        Notification::create([
+            'user_id' => (string) $requisition->user_id,
+            'title' => 'Requisition Cancelled',
+            'message' => 'This requisition was cancelled by '.$request->user()->name.'.',
+            'type' => 'warning',
+            'link' => '/requisition/'.$requisition->getKey(),
+            'is_read' => false,
         ]);
 
-        return response()->json($requisition);
+        $this->logActivity($requisition, $request->user(), 'Cancelled Requisition', $request->ip());
+
+        return response()->json(new RequisitionResource($requisition->fresh()));
     }
 
-    public function uploadInvoice(Request $request, $id)
+    private function validateApprovalToken(?Requisition $requisition, string $token, string $action): ?string
     {
-        $user = $request->user();
-        if (!in_array($user->role, ['finance', 'admin'])) {
-            return response()->json(['message' => 'Unauthorized'], 403);
+        if (! $requisition) {
+            return 'This requisition no longer exists.';
         }
 
-        $request->validate([
-            'invoice' => 'required|file|mimes:pdf,jpg,jpeg,png|max:5120',
-            'invoice_amount' => 'required|numeric|min:0',
-            'vendor_bank_code' => 'required|string',
-            'vendor_account_number' => 'required|string',
-            'vendor_account_name' => 'required|string'
+        if ($token === '' || ! $requisition->approval_token || ! hash_equals((string) $requisition->approval_token, $token)) {
+            return 'This approval link is invalid or has already been used.';
+        }
+
+        if ($requisition->approval_token_expires_at && $requisition->approval_token_expires_at->isPast()) {
+            return 'This approval link has expired.';
+        }
+
+        if (! in_array($action, ['approve', 'reject'], true)) {
+            return 'Unknown approval action.';
+        }
+
+        if (! $requisition->isPending()) {
+            return 'This requisition is no longer awaiting approval.';
+        }
+
+        return null;
+    }
+
+    private function logActivity(Requisition $requisition, User $user, string $action, ?string $ip, ?array $changes = null): void
+    {
+        AuditLog::create([
+            'requisition_id' => (string) $requisition->getKey(),
+            'user_id' => (string) $user->getKey(),
+            'user_name' => $user->name,
+            'ip_address' => $ip,
+            'action' => $action,
+            'changes' => $changes,
         ]);
-
-        $requisition = Requisition::findOrFail($id);
-        $requisition->invoice_attachment = $request->file('invoice')->store('invoices');
-        $requisition->invoice_amount = (float) $request->input('invoice_amount');
-        $requisition->vendor_bank_code = $request->input('vendor_bank_code');
-        $requisition->vendor_account_number = $request->input('vendor_account_number');
-        $requisition->vendor_account_name = $request->input('vendor_account_name');
-        
-        $dirty = $requisition->getDirty();
-        $changes = [];
-        foreach ($dirty as $field => $newValue) {
-            if ($field === 'updated_at') continue;
-            $changes[$field] = [
-                'old' => $requisition->getOriginal($field),
-                'new' => $newValue
-            ];
-        }
-
-        $requisition->save();
-
-        $this->logActivity($requisition->id, $user, 'Uploaded Invoice', $request->ip(), $changes);
-
-        return response()->json($requisition);
     }
 }

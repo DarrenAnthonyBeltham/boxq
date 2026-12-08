@@ -9,6 +9,8 @@ const api = axios.create({
     }
 });
 
+let isHandlingUnauthorized = false;
+
 api.interceptors.request.use(
     (config) => {
         const token = localStorage.getItem('token');
@@ -34,7 +36,8 @@ api.interceptors.response.use(
                 localStorage.removeItem('token');
                 localStorage.removeItem('user');
                 
-                if (window.location.pathname !== '/login') {
+                if (window.location.pathname !== '/login' && !isHandlingUnauthorized) {
+                    isHandlingUnauthorized = true;
                     toast.error('Your session has expired. Please log in again.');
                     setTimeout(() => {
                         window.location.href = '/login';
