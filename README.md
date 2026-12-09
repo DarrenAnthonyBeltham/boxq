@@ -6,12 +6,6 @@
 
 ## About
 
-**Short description (GitHub "About"):**
-
-> End-to-end procurement and spend-management platform — requisitions, multi-stage approvals, budgets, purchase orders, goods receipts, vendor portal, OCR invoice capture, payments, and analytics.
-
-**Longer description:**
-
 BoxQ is a full-stack procurement platform for teams that need control over how money is requested and spent. Employees raise requisitions with line items, taxes, attachments, and cost centers; managers, VPs, and finance approve them through a configurable multi-stage workflow; finance then issues purchase orders, receives goods, uploads invoices (optionally captured with OCR), and pays vendors. Budgets are checked automatically, every step is auditable, and analytics surface spend by department, vendor, and item.
 
 The project is split into two deployable parts:
