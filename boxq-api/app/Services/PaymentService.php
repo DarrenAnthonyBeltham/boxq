@@ -15,11 +15,12 @@ use Throwable;
 
 class PaymentService
 {
-    public function __construct(private readonly RequisitionNotifier $notifier)
-    {
-    }
+    public function __construct(
+        private readonly RequisitionNotifier $notifier,
+        private readonly BudgetService $budgets
+    ) {}
 
-    public function initiate(Requisition $requisition, User $user, float $amount, ?string $note = null): Payment
+    public function initiate(Requisition $requisition, User $user, float $amount, ?string $note = null, ?Payment $existingPayment = null): Payment
     {
         if (! (bool) config('boxq.payments.enabled')) {
             throw new DomainException('Payment gateway is disabled.');
@@ -38,15 +39,15 @@ class PaymentService
         }
 
         try {
-            return Cache::lock('boxq:payment:'.(string) $requisition->getKey(), 30)->block(5, function () use ($requisition, $user, $amount, $note, $secretKey) {
-                return $this->initiateLocked($requisition, $user, $amount, $note, $secretKey);
+            return Cache::lock('boxq:payment:'.(string) $requisition->getKey(), 30)->block(5, function () use ($requisition, $user, $amount, $note, $secretKey, $existingPayment) {
+                return $this->initiateLocked($requisition, $user, $amount, $note, $secretKey, $existingPayment);
             });
         } catch (LockTimeoutException) {
             throw new DomainException('Another payment attempt is in progress. Please retry shortly.');
         }
     }
 
-    private function initiateLocked(Requisition $requisition, User $user, int $amount, ?string $note, string $secretKey): Payment
+    private function initiateLocked(Requisition $requisition, User $user, int $amount, ?string $note, string $secretKey, ?Payment $existingPayment = null): Payment
     {
         $requisition = Requisition::query()->findOrFail($requisition->getKey());
 
@@ -73,29 +74,48 @@ class PaymentService
             throw new DomainException('Payment amount exceeds the remaining balance of Rp'.number_format($remaining, 0, ',', '.'));
         }
 
-        $inFlight = Payment::query()
+        $inFlightQuery = Payment::query()
             ->where('requisition_id', (string) $requisition->getKey())
-            ->whereIn('status', [Payment::STATUS_PENDING, Payment::STATUS_PROCESSING])
-            ->exists();
+            ->whereIn('status', [Payment::STATUS_PENDING, Payment::STATUS_PROCESSING]);
 
-        if ($inFlight) {
+        if ($existingPayment) {
+            $inFlightQuery->where('_id', '!=', $existingPayment->getKey());
+        }
+
+        if ($inFlightQuery->exists()) {
             throw new DomainException('A payment is already being processed for this requisition.');
         }
 
         $externalId = 'req_'.$requisition->getKey().'_'.Str::uuid();
 
-        $payment = Payment::create([
-            'requisition_id' => (string) $requisition->getKey(),
-            'external_id' => $externalId,
-            'provider' => 'xendit',
-            'amount' => $amount,
-            'currency' => 'IDR',
-            'bank_code' => $requisition->vendor_bank_code,
-            'account_number' => $requisition->vendor_account_number,
-            'account_name' => $requisition->vendor_account_name,
-            'status' => Payment::STATUS_PENDING,
-            'created_by' => (string) $user->getKey(),
-        ]);
+        if ($existingPayment) {
+            $existingPayment->fill([
+                'external_id' => $externalId,
+                'provider' => 'xendit',
+                'amount' => $amount,
+                'currency' => 'IDR',
+                'bank_code' => $requisition->vendor_bank_code,
+                'account_number' => $requisition->vendor_account_number,
+                'account_name' => $requisition->vendor_account_name,
+                'status' => Payment::STATUS_PENDING,
+                'failure_reason' => null,
+            ]);
+            $existingPayment->save();
+            $payment = $existingPayment;
+        } else {
+            $payment = Payment::create([
+                'requisition_id' => (string) $requisition->getKey(),
+                'external_id' => $externalId,
+                'provider' => 'xendit',
+                'amount' => $amount,
+                'currency' => 'IDR',
+                'bank_code' => $requisition->vendor_bank_code,
+                'account_number' => $requisition->vendor_account_number,
+                'account_name' => $requisition->vendor_account_name,
+                'status' => Payment::STATUS_PENDING,
+                'created_by' => (string) $user->getKey(),
+            ]);
+        }
 
         try {
             $response = Http::withBasicAuth($secretKey, '')
@@ -233,6 +253,10 @@ class PaymentService
                 : Requisition::STATUS_PARTIALLY_PAID;
             $requisition->payment_failure_reason = null;
             $requisition->save();
+
+            if ($requisition->status === Requisition::STATUS_PAID) {
+                $this->budgets->consume($requisition);
+            }
 
             $this->notifier->paid($requisition);
 

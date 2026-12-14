@@ -9,7 +9,9 @@ use MongoDB\Laravel\Eloquent\Model;
 class PersonalAccessToken extends Model implements HasAbilities
 {
     protected $connection = 'mongodb';
+
     protected $collection = 'personal_access_tokens';
+
     protected $keyType = 'string';
 
     protected $casts = [

@@ -19,6 +19,7 @@ class UpdateRequisitionRequest extends FormRequest
         $isDraft = $this->input('status') === 'Draft';
 
         return [
+            'category' => ['nullable', 'string', 'max:100'],
             'justification' => [$isDraft ? 'nullable' : 'required', 'string', $isDraft ? 'max:2000' : 'min:10', 'max:2000'],
             'items' => ['required', 'array', 'min:1'],
             'items.*.name' => [$isDraft ? 'nullable' : 'required', 'string', 'max:255'],

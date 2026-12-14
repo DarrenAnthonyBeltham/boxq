@@ -1,0 +1,155 @@
+<script setup lang="ts">
+import { ref, computed, onMounted } from 'vue';
+import { useToast } from 'vue-toastification';
+import api from '../services/api';
+
+interface CommentItem {
+    id?: string;
+    _id?: string;
+    user_name: string;
+    user_role?: string;
+    body: string;
+    created_at: string;
+}
+
+interface MentionUser {
+    id: string;
+    name: string;
+    email: string;
+    role: string;
+}
+
+const props = defineProps<{ requisitionId: string }>();
+
+const toast = useToast();
+const comments = ref<CommentItem[]>([]);
+const users = ref<MentionUser[]>([]);
+const body = ref('');
+const selectedMentionIds = ref<string[]>([]);
+const submitting = ref(false);
+
+const mentionQuery = computed(() => {
+    const match = body.value.match(/@([A-Za-z0-9._-]*)$/);
+    return match ? (match[1] ?? '').toLowerCase() : null;
+});
+
+const mentionSuggestions = computed(() => {
+    if (mentionQuery.value === null) return [];
+    const q = mentionQuery.value;
+    return users.value
+        .filter(u => u.name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q))
+        .slice(0, 6);
+});
+
+const fetchComments = async () => {
+    try {
+        const res = await api.get(`/requisitions/${props.requisitionId}/comments`);
+        comments.value = res.data || [];
+    } catch {
+        // Non-fatal
+    }
+};
+
+const fetchUsers = async () => {
+    try {
+        const res = await api.get('/users/mentionable');
+        users.value = res.data || [];
+    } catch {
+        // Non-fatal
+    }
+};
+
+const insertMention = (u: MentionUser) => {
+    body.value = body.value.replace(/@([A-Za-z0-9._-]*)$/, `@${u.name.replace(/\s+/g, '.')} `);
+    if (!selectedMentionIds.value.includes(u.id)) {
+        selectedMentionIds.value.push(u.id);
+    }
+};
+
+const postComment = async () => {
+    if (!body.value.trim()) return;
+    submitting.value = true;
+    try {
+        const res = await api.post(`/requisitions/${props.requisitionId}/comments`, {
+            body: body.value.trim(),
+            mention_ids: selectedMentionIds.value,
+        });
+        comments.value.push(res.data);
+        body.value = '';
+        selectedMentionIds.value = [];
+    } catch {
+        toast.error('Failed to post comment.');
+    } finally {
+        submitting.value = false;
+    }
+};
+
+onMounted(() => {
+    fetchComments();
+    fetchUsers();
+});
+</script>
+
+<template>
+    <div class="card border-0 shadow-sm mb-4">
+        <div class="card-body p-4">
+            <h6 class="fw-bold text-dark mb-3">
+                <i class="fa-regular fa-comments me-2"></i>Discussion &amp; @Mentions ({{ comments.length }})
+            </h6>
+
+            <div v-if="comments.length === 0" class="text-muted small mb-3">
+                No comments yet. Type <code>@</code> to mention a teammate or approver.
+            </div>
+            <div v-else class="d-flex flex-column gap-3 mb-3">
+                <div v-for="c in comments" :key="c.id || c._id" class="bg-light p-3 rounded border">
+                    <div class="d-flex justify-content-between align-items-center mb-1">
+                        <span class="fw-bold small text-dark">
+                            {{ c.user_name }}
+                            <span v-if="c.user_role" class="badge bg-white text-secondary border ms-1 text-uppercase" style="font-size: 0.65rem;">{{ c.user_role }}</span>
+                        </span>
+                        <span class="text-muted" style="font-size: 0.72rem;">{{ new Date(c.created_at).toLocaleString() }}</span>
+                    </div>
+                    <p class="mb-0 small text-dark" style="white-space: pre-wrap;">{{ c.body }}</p>
+                </div>
+            </div>
+
+            <div class="position-relative">
+                <textarea
+                    v-model="body"
+                    class="form-control form-control-sm mb-2"
+                    rows="2"
+                    placeholder="Add a comment... Use @name to notify someone"
+                ></textarea>
+
+                <div
+                    v-if="mentionSuggestions.length > 0"
+                    class="list-group shadow position-absolute w-100 boxq-scroll"
+                    style="bottom: 100%; z-index: 20; max-height: 220px; overflow-y: auto;"
+                >
+                    <button
+                        v-for="u in mentionSuggestions"
+                        :key="u.id"
+                        type="button"
+                        class="list-group-item list-group-item-action py-1 px-3 small d-flex justify-content-between align-items-center gap-2"
+                        @click="insertMention(u)"
+                    >
+                        <span class="fw-bold text-truncate">{{ u.name }}</span>
+                        <span class="text-muted text-truncate" style="max-width: 60%;">{{ u.role }} · {{ u.email }}</span>
+                    </button>
+                </div>
+
+                <div class="d-flex justify-content-end">
+                    <button
+                        type="button"
+                        class="btn btn-dark btn-sm fw-bold px-3"
+                        :disabled="submitting || !body.trim()"
+                        @click="postComment"
+                    >
+                        <span v-if="submitting" class="spinner-border spinner-border-sm me-1"></span>
+                        Post Comment
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</template>

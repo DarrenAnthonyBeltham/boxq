@@ -7,7 +7,6 @@ use App\Http\Requests\Profile\UpdatePreferencesRequest;
 use App\Http\Requests\Profile\UploadAvatarRequest;
 use App\Http\Resources\UserResource;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;

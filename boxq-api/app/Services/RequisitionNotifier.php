@@ -15,7 +15,7 @@ use Throwable;
 
 class RequisitionNotifier
 {
-    public function submitted(Requisition $requisition, User $requester): void
+    public function submitted(Requisition $requisition, User $requester, ?Collection $resolvedApprovers = null): void
     {
         $link = $this->link($requisition);
 
@@ -41,6 +41,12 @@ class RequisitionNotifier
                     new RequisitionStatusMail($requisition, 'Request auto-approved', 'A request was auto-approved and is ready for processing.', $this->frontendLink($requisition))
                 );
             }
+
+            return;
+        }
+
+        if ($resolvedApprovers !== null) {
+            $this->notifyUsersForStage($requisition, (string) ($requisition->approval_stage ?: 'Approval'), $resolvedApprovers);
 
             return;
         }
@@ -191,7 +197,7 @@ class RequisitionNotifier
     private function notifyApprovers(Requisition $requisition, ?string $stage): void
     {
         $approvers = match ($stage) {
-            'VP' => $this->admins(),
+            'VP' => $this->vpUsers()->isNotEmpty() ? $this->vpUsers() : $this->admins(),
             'Finance Director' => $this->financeUsers(),
             default => $this->managersFor($requisition->department),
         };
@@ -303,6 +309,38 @@ class RequisitionNotifier
         }
 
         return $managers->unique(fn (User $user) => (string) $user->getKey())->values();
+    }
+
+    public function notifyUsersForStage(Requisition $requisition, string $stageName, Collection $approvers): void
+    {
+        if ($approvers->isEmpty()) {
+            $this->sendFallbackApproval($requisition);
+
+            return;
+        }
+
+        foreach ($approvers as $approver) {
+            $this->notify(
+                $approver,
+                "Action Required: {$stageName} Approval",
+                "A request from {$requisition->requester} requires your review.",
+                'warning',
+                $this->link($requisition),
+                $approver->notificationPreference('email_on_new', true),
+                new ManagerApprovalEmail($requisition, $approver)
+            );
+        }
+    }
+
+    private function vpUsers(): Collection
+    {
+        return User::query()
+            ->where(function ($query) {
+                $query->where('role', User::ROLE_VP)
+                    ->orWhere('permissions', 'approvals.vp');
+            })
+            ->where('is_active', '!=', false)
+            ->get();
     }
 
     private function admins(): Collection

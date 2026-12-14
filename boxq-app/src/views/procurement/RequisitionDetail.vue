@@ -5,6 +5,10 @@ import { useToast } from 'vue-toastification';
 import axios from 'axios';
 import api from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import RequisitionComments from '../../components/RequisitionComments.vue';
+import { useI18n } from '../../i18n';
+import { confirmDialog } from '../../composables/useDialog';
+import { downloadBlob, formatShortId, getRequisitionStatusBadge } from '../../utils/formatting';
 
 interface RequisitionItem { name: string; price: number; qty: number; }
 interface CostCenter { department: string; percentage: number; }
@@ -17,18 +21,61 @@ interface AuditLog {
     ip_address?: string;
 }
 interface Vendor { _id?: string; id?: string | number; name: string; email: string; address?: string; tax_id?: string; terms?: string; payment_terms?: string; }
+interface WorkflowDecision {
+    user_id: string;
+    user_name: string;
+    decision: string;
+    reason?: string;
+    decided_at: string;
+}
+interface WorkflowStep {
+    index: number;
+    name: string;
+    mode: string;
+    quorum: string;
+    quorum_count?: number;
+    status: string;
+    sla_due_at?: string | null;
+    decisions?: WorkflowDecision[];
+}
+interface ApprovalWorkflow {
+    rule_name: string;
+    auto_approved: boolean;
+    current_step_index: number | null;
+    steps: WorkflowStep[];
+}
+interface AiApprovalSummary {
+    requisition_id: string;
+    risk_level: 'low' | 'medium' | 'high';
+    pct_vs_median: number | null;
+    headline: string;
+    bullets: string[];
+}
+interface OcrExtractedLine {
+    description: string;
+    qty: number;
+    unit_price: number;
+    confidence: number;
+    needs_review: boolean;
+    matched_po_line_id?: string | null;
+    matched_po_line_name?: string | null;
+    match_score?: number;
+}
 interface Requisition {
-    id: number; _id?: string; user_id: string; requester: string; department: string; justification: string;
+    id: number | string; _id?: string; user_id: string; requester: string; department: string; category?: string; justification: string;
     items: RequisitionItem[]; subtotal: number; has_tax: boolean; tax_amount: number; total_price: number;
     currency: string; exchange_rate: number; cost_centers: CostCenter[]; status: string; approval_stage?: string;
-    reason?: string; attachment?: string; is_over_budget?: boolean; invoice_attachment?: string;
+    approval_workflow?: ApprovalWorkflow | null;
+    reason?: string; attachment?: string; is_over_budget?: boolean; budget_status?: string; invoice_attachment?: string;
     invoice_amount?: number; vendor_bank_code?: string; vendor_account_number?: string; vendor_account_name?: string;
     amount_paid?: number; paid_by?: string; paid_at?: string; reconciled_by?: string; reconciled_at?: string; created_at: string; vendor_email?: string;
+    can?: { approve?: boolean; reject?: boolean; recall?: boolean; cancel?: boolean; pay?: boolean; };
 }
 
 const route = useRoute();
 const router = useRouter();
 const toast = useToast();
+const { t } = useI18n();
 const requisition = ref<Requisition | null>(null);
 const auditLogs = ref<AuditLog[]>([]);
 const vendors = ref<Vendor[]>([]);
@@ -40,6 +87,8 @@ const isRecalling = ref(false);
 const isSendingPo = ref(false);
 const isDownloading = ref(false);
 const isDownloadingFile = ref(false);
+const previewUrl = ref<string | null>(null);
+const previewMime = ref('');
 const showRejectInput = ref(false);
 const rejectReason = ref('');
 const selectedVendorId = ref<string | number>('');
@@ -50,6 +99,10 @@ const accountNumberInput = ref('');
 const accountNameInput = ref('');
 const isUploadingInvoice = ref(false);
 const isAiScanning = ref(false);
+const aiSummary = ref<AiApprovalSummary | null>(null);
+const ocrExtractedLines = ref<OcrExtractedLine[]>([]);
+const ocrLowConfidenceFields = ref<string[]>([]);
+const ocrConfidences = ref<{ amount?: number; vendor_name?: number }>({});
 const paymentNotes = ref('');
 const partialPaymentAmount = ref<number | null>(null);
 let pollingInterval: ReturnType<typeof setInterval> | null = null;
@@ -85,7 +138,7 @@ onMounted(async () => {
     const userData = localStorage.getItem('user');
     if (userData) currentUser.value = JSON.parse(userData);
     await fetchRequisition();
-    await fetchAuditLogs();
+    await Promise.all([fetchAuditLogs(), fetchAiSummary()]);
     if (['finance', 'admin'].includes(currentUser.value.role)) {
         await fetchVendors();
     }
@@ -97,8 +150,8 @@ onUnmounted(() => {
 
 const fetchVendors = async () => {
     try {
-        const response = await api.get('/vendors');
-        vendors.value = response.data.data || response.data;
+        const response = await api.get('/vendors', { params: { all: 1 } });
+        vendors.value = Array.isArray(response.data) ? response.data : (response.data.data || []);
     } catch (error) {}
 };
 
@@ -132,8 +185,45 @@ const fetchAuditLogs = async () => {
     }
 };
 
-const cloneRequest = () => {
-    if (requisition.value) router.push(`/create?clone_id=${requisition.value._id || requisition.value.id}`);
+const fetchAiSummary = async () => {
+    try {
+        const response = await api.get(`/ai/requisitions/${route.params.id}/summary`);
+        aiSummary.value = response.data;
+    } catch {
+        aiSummary.value = null;
+    }
+};
+
+const duplicateToDraft = async () => {
+    if (!requisition.value) return;
+    isProcessing.value = true;
+    try {
+        const res = await api.post(`/requisitions/${requisition.value._id || requisition.value.id}/duplicate`);
+        toast.success('Duplicated into a new Draft requisition.');
+        router.push(`/create?id=${res.data.id || res.data._id}`);
+    } catch {
+        toast.error('Failed to duplicate request.');
+    } finally {
+        isProcessing.value = false;
+    }
+};
+
+const openFilePreview = async (type: 'request' | 'invoice') => {
+    try {
+        const res = await api.get(`/requisitions/${route.params.id}/file/${type}/preview`, { responseType: 'blob' });
+        const mime = (res.headers['content-type'] as string) || 'application/pdf';
+        previewMime.value = mime;
+        previewUrl.value = window.URL.createObjectURL(new Blob([res.data], { type: mime }));
+    } catch {
+        toast.error('Failed to preview attachment.');
+    }
+};
+
+const closeFilePreview = () => {
+    if (previewUrl.value) {
+        window.URL.revokeObjectURL(previewUrl.value);
+        previewUrl.value = null;
+    }
 };
 
 const assignVendorAndCreatePo = async () => {
@@ -176,13 +266,7 @@ const downloadSecureFile = async (type: string) => {
             }
         }
 
-        const url = window.URL.createObjectURL(new Blob([response.data]));
-        const link = document.createElement('a');
-        link.href = url;
-        link.setAttribute('download', filename);
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+        downloadBlob(new Blob([response.data]), filename);
         toast.success("Document downloaded securely!");
     } catch (error) {
         toast.error("Failed to download document. You may not have permission.");
@@ -197,13 +281,7 @@ const downloadPo = async () => {
         toast.info("Generating PDF Document...");
         const reqId = String(route.params.id);
         const response = await api.get(`/requisitions/${reqId}/po`, { responseType: 'blob' });
-        const url = window.URL.createObjectURL(new Blob([response.data]));
-        const link = document.createElement('a');
-        link.href = url;
-        link.setAttribute('download', `PO-${reqId.slice(-8).toUpperCase()}.pdf`);
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+        downloadBlob(new Blob([response.data], { type: 'application/pdf' }), `PO-${formatShortId(reqId)}.pdf`);
         toast.success("Purchase Order Downloaded!");
     } catch (error) {
         toast.error("Failed to generate PDF.");
@@ -242,14 +320,24 @@ const hasVariance = computed(() => {
 
 const canApprove = computed(() => {
     if (!requisition.value || requisition.value.status !== 'Pending') return false;
+    if (typeof requisition.value.can?.approve === 'boolean') {
+        return requisition.value.can.approve;
+    }
     const role = currentUser.value.role;
     const stage = requisition.value.approval_stage;
-    
+
     if (role === 'admin') return true;
     if (role === 'manager' && stage === 'Manager') return true;
+    if (role === 'vp' && stage === 'VP') return true;
     if (role === 'finance' && stage === 'Finance Director') return true;
-    
+
     return false;
+});
+
+const canEditDraft = computed(() => {
+    if (!requisition.value || requisition.value.status !== 'Draft') return false;
+    const currentUserId = currentUser.value.id || currentUser.value._id;
+    return requisition.value.user_id === currentUserId;
 });
 
 const canRecall = computed(() => {
@@ -259,14 +347,19 @@ const canRecall = computed(() => {
 });
 
 const recallRequest = async () => {
-    if (!confirm("Are you sure you want to recall this request back to Draft mode?")) return;
-    
+    const confirmed = await confirmDialog({
+        title: 'Recall to Draft',
+        message: 'Are you sure you want to recall this request back to Draft mode so you can edit it?',
+        confirmText: 'Recall to Draft',
+    });
+    if (!confirmed) return;
+
     isRecalling.value = true;
     try {
         await api.post(`/requisitions/${route.params.id}/recall`);
-        toast.success("Request recalled successfully.");
-        router.push('/create?clone_id=' + route.params.id);
-    } catch (error: unknown) {
+        toast.success("Request recalled to Draft.");
+        router.push(`/create?id=${route.params.id}`);
+    } catch {
         toast.error("Failed to recall request.");
         isRecalling.value = false;
     }
@@ -330,7 +423,10 @@ const handleInvoiceSelect = async (event: Event) => {
             const maxAttempts = 15;
             for (let attempt = 0; attempt < maxAttempts; attempt++) {
                 await new Promise(resolve => setTimeout(resolve, 1500));
-                const pollResponse = await api.post('/ocr/poll-invoice', { job_id: ocrData.job_id });
+                const pollResponse = await api.post('/ocr/poll-invoice', {
+                    job_id: ocrData.job_id,
+                    requisition_id: String(route.params.id),
+                });
                 if (pollResponse.data?.status === 'done') {
                     ocrData = pollResponse.data;
                     break;
@@ -340,8 +436,11 @@ const handleInvoiceSelect = async (event: Event) => {
 
         if (ocrData?.amount) invoiceAmountInput.value = ocrData.amount;
         if (ocrData?.vendor_name) accountNameInput.value = ocrData.vendor_name;
+        ocrExtractedLines.value = Array.isArray(ocrData?.line_items) ? ocrData.line_items : [];
+        ocrLowConfidenceFields.value = Array.isArray(ocrData?.low_confidence_fields) ? ocrData.low_confidence_fields : [];
+        ocrConfidences.value = ocrData?.confidences || {};
 
-        if (ocrData?.amount || ocrData?.vendor_name) {
+        if (ocrData?.amount || ocrData?.vendor_name || ocrExtractedLines.value.length > 0) {
             toast.success("AI extraction successful!");
         } else {
             toast.info("AI scan finished without clear fields. Please verify details manually.");
@@ -406,14 +505,7 @@ const hasInvoice = computed(() => !!requisition.value?.invoice_attachment);
 const canPay = computed(() => isApprovedMatch.value && isPOMatch.value && isGRNMatch.value && hasInvoice.value);
 const canSubmitPayment = computed(() => canPay.value && !(hasVariance.value && paymentNotes.value.trim() === '') && (partialPaymentAmount.value && partialPaymentAmount.value > 0));
 
-const getStatusBadge = (status: string) => {
-    const map: Record<string, string> = {
-        'Approved': 'bg-success', 'Rejected': 'bg-danger', 'PO Created': 'bg-info text-dark', 'Received': 'bg-primary',
-        'Processing Payment': 'bg-warning text-dark', 'Partially Paid': 'bg-warning text-dark', 'Payment Failed': 'bg-danger',
-        'Paid': 'bg-dark text-white', 'Reconciled': 'bg-success border-success text-white shadow'
-    };
-    return map[status] || 'bg-warning text-dark';
-};
+const getStatusBadge = (status: string) => getRequisitionStatusBadge(status);
 
 const formatDate = (dateString: string) => new Date(dateString).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 </script>
@@ -422,18 +514,19 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
 
 <template>
     <MainLayout>
-        <div class="mb-4 d-flex justify-content-between align-items-center">
+        <div class="mb-4 d-flex justify-content-between align-items-start align-items-md-center flex-wrap gap-3">
             <div class="d-flex align-items-center gap-3">
-                <button @click="router.push('/')" class="btn btn-outline-secondary"><i class="fa-solid fa-arrow-left"></i></button>
-                <div><h3 class="fw-bold text-dark mb-0">Requisition Details</h3><p class="text-muted mb-0 small">Review and process the purchase request.</p></div>
+                <button @click="router.push('/')" class="btn btn-outline-secondary" aria-label="Back to dashboard"><i class="fa-solid fa-arrow-left" aria-hidden="true"></i></button>
+                <div><h3 class="fw-bold text-dark mb-0">{{ t('req.detailsTitle') }}</h3><p class="text-muted mb-0 small">{{ t('req.detailsSubtitle') }}</p></div>
             </div>
-            <div class="d-flex gap-2">
+            <div class="d-flex flex-wrap gap-2">
                 <button v-if="isPOMatch && ['admin', 'finance'].includes(currentUser.role)" @click="emailPoToVendor" class="btn btn-dark shadow-sm" :disabled="isSendingPo"><span v-if="isSendingPo" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-envelope me-2"></i>Email PO to Vendor</button>
                 <button v-if="isPOMatch" @click="downloadPo" class="btn btn-outline-dark shadow-sm" :disabled="isDownloading"><span v-if="isDownloading" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-file-pdf me-2"></i>Download PO</button>
-                <button v-if="canApprove" @click="updateStatus('Approved')" class="btn btn-success fw-bold shadow-sm" :disabled="isProcessing"><span v-if="isProcessing" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-check me-1"></i> Approve</button>
-                <button v-if="canApprove" @click="showRejectInput = true" class="btn btn-danger fw-bold shadow-sm" :disabled="isProcessing"><i class="fa-solid fa-xmark me-1"></i> Reject</button>
+                <button v-if="canApprove" @click="updateStatus('Approved')" class="btn btn-success fw-bold shadow-sm" :disabled="isProcessing"><span v-if="isProcessing" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-check me-1"></i> {{ t('req.approve') }}</button>
+                <button v-if="canApprove" @click="showRejectInput = true" class="btn btn-danger fw-bold shadow-sm" :disabled="isProcessing"><i class="fa-solid fa-xmark me-1"></i> {{ t('req.reject') }}</button>
+                <router-link v-if="canEditDraft && requisition" :to="`/create?id=${requisition._id || requisition.id}`" class="btn btn-primary fw-bold shadow-sm"><i class="fa-solid fa-pen-to-square me-2"></i>{{ t('req.editDraft') }}</router-link>
                 <button v-if="canRecall" @click="recallRequest" class="btn btn-warning fw-bold shadow-sm" :disabled="isRecalling || isProcessing"><span v-if="isRecalling" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-rotate-left me-2"></i>Recall to Draft</button>
-                <button @click="cloneRequest" class="btn btn-outline-primary shadow-sm" :disabled="isProcessing"><i class="fa-solid fa-copy me-2"></i>Clone Request</button>
+                <button @click="duplicateToDraft" class="btn btn-outline-secondary shadow-sm" :disabled="isProcessing"><i class="fa-regular fa-clone me-2"></i>{{ t('req.duplicateDraft') }}</button>
             </div>
         </div>
 
@@ -443,15 +536,15 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
             <div class="col-lg-8">
                 <div class="card border-0 shadow-sm mb-4">
                     <div class="card-body p-4">
-                        <div class="d-flex justify-content-between align-items-start mb-4">
+                        <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-4">
                             <div>
                                 <h5 class="fw-bold mb-1">Request by {{ requisition.requester }}</h5>
                                 <span class="text-muted small">{{ requisition.department }} Department • {{ formatDate(requisition.created_at) }}</span>
                             </div>
                             <div class="text-end d-flex flex-column align-items-end gap-1">
-                                <div class="d-flex align-items-center gap-2 mb-1">
+                                <div class="d-flex align-items-center flex-wrap gap-2 mb-1">
                                     <span v-if="requisition.is_over_budget" class="badge bg-danger px-3 py-2 fs-6 shadow-sm border border-danger"><i class="fa-solid fa-triangle-exclamation me-1"></i> OVER BUDGET</span>
-                                    <span class="badge px-3 py-2 fs-6 shadow-sm border" :class="getStatusBadge(requisition.status)"><i v-if="requisition.status === 'Reconciled'" class="fa-solid fa-shield-check me-1"></i>{{ requisition.status }}</span>
+                                    <span class="badge px-3 py-2 fs-6 shadow-sm border" :class="getStatusBadge(requisition.status)"><i v-if="requisition.status === 'Reconciled'" class="fa-solid fa-shield-halved me-1"></i>{{ requisition.status }}</span>
                                 </div>
                                 <span v-if="requisition.status === 'Pending' && requisition.approval_stage" class="small text-muted fw-bold">Awaiting: {{ requisition.approval_stage }}</span>
                             </div>
@@ -461,10 +554,15 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
 
                         <div v-if="requisition.attachment" class="mb-4">
                             <h6 class="text-uppercase text-muted small fw-bold mb-2">Attached Documentation</h6>
-                            <button @click="downloadSecureFile('request')" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center" :disabled="isDownloadingFile">
-                                <span v-if="isDownloadingFile" class="spinner-border spinner-border-sm me-2"></span>
-                                <i v-else class="fa-solid fa-lock me-2"></i> Download Secure File
-                            </button>
+                            <div class="d-flex gap-2">
+                                <button @click="openFilePreview('request')" class="btn btn-outline-dark btn-sm d-inline-flex align-items-center">
+                                    <i class="fa-regular fa-eye me-2"></i> Preview
+                                </button>
+                                <button @click="downloadSecureFile('request')" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center" :disabled="isDownloadingFile">
+                                    <span v-if="isDownloadingFile" class="spinner-border spinner-border-sm me-2"></span>
+                                    <i v-else class="fa-solid fa-lock me-2"></i> Download Secure File
+                                </button>
+                            </div>
                         </div>
 
                         <h6 class="text-uppercase text-muted small fw-bold mb-3 mt-5">Line Items</h6>
@@ -485,10 +583,50 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                             <h6 class="text-uppercase text-muted small fw-bold mb-3">Cost Center Allocation</h6>
                             <div class="d-flex flex-wrap gap-2"><span v-for="(cc, index) in requisition.cost_centers" :key="index" class="badge bg-light text-dark border p-2">{{ cc.department }} ({{ cc.percentage }}%)</span></div>
                         </div>
+
+                        <div v-if="requisition.approval_workflow && requisition.approval_workflow.steps?.length" class="mt-4 border-top pt-4">
+                            <div class="d-flex justify-content-between align-items-center mb-3">
+                                <h6 class="text-uppercase text-muted small fw-bold mb-0">Approval Pipeline</h6>
+                                <span class="badge bg-light text-dark border">{{ requisition.approval_workflow.rule_name }}</span>
+                            </div>
+                            <div class="d-flex flex-column gap-2">
+                                <div
+                                    v-for="step in requisition.approval_workflow.steps"
+                                    :key="step.index"
+                                    class="p-3 rounded border d-flex justify-content-between align-items-start"
+                                    :class="step.status === 'approved' ? 'bg-success bg-opacity-10 border-success' : (step.status === 'rejected' ? 'bg-danger bg-opacity-10 border-danger' : (requisition.approval_workflow.current_step_index === step.index ? 'bg-primary bg-opacity-10 border-primary' : 'bg-light'))"
+                                >
+                                    <div>
+                                        <div class="fw-bold small text-dark">
+                                            {{ step.index + 1 }}. {{ step.name }}
+                                            <span class="badge bg-white text-secondary border ms-1">{{ step.mode }}</span>
+                                            <span v-if="step.mode === 'parallel'" class="badge bg-white text-secondary border ms-1">quorum: {{ step.quorum }}</span>
+                                        </div>
+                                        <div v-if="step.decisions && step.decisions.length > 0" class="small text-muted mt-1">
+                                            <span v-for="(dec, dIdx) in step.decisions" :key="dIdx" class="me-2">
+                                                <i class="fa-solid" :class="dec.decision === 'approved' ? 'fa-check text-success' : 'fa-xmark text-danger'"></i>
+                                                {{ dec.user_name }}
+                                            </span>
+                                        </div>
+                                        <div v-else-if="step.sla_due_at && step.status === 'pending'" class="small text-muted mt-1">
+                                            SLA due: {{ formatDate(step.sla_due_at) }}
+                                        </div>
+                                    </div>
+                                    <span
+                                        class="badge text-uppercase"
+                                        :class="step.status === 'approved' ? 'bg-success' : (step.status === 'rejected' ? 'bg-danger' : (step.status === 'skipped' ? 'bg-secondary' : 'bg-warning text-dark'))"
+                                    >
+                                        {{ step.status }}
+                                    </span>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </div>
                 
-                <div class="card border-0 shadow-sm mb-4">
+                <RequisitionComments :requisition-id="String(requisition._id || requisition.id)" />
+
+                <div class="card border-0 shadow-sm mb-4 boxq-cv-auto">
                     <div class="card-body p-4">
                         <h6 class="fw-bold text-dark mb-4"><i class="fa-solid fa-clock-rotate-left me-2"></i>SOC2 Audit Trail</h6>
                         <div v-if="auditLogs.length === 0" class="text-muted small">No activity recorded yet.</div>
@@ -525,6 +663,28 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
 
             <div class="col-lg-4">
                 
+                <div
+                    v-if="aiSummary"
+                    class="card border-0 shadow-sm mb-4 border-top border-3"
+                    :class="aiSummary.risk_level === 'high' ? 'border-danger' : (aiSummary.risk_level === 'medium' ? 'border-warning' : 'border-info')"
+                >
+                    <div class="card-body p-4">
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <h6 class="fw-bold text-dark mb-0"><i class="fa-solid fa-wand-magic-sparkles text-primary me-2"></i>{{ t('req.aiApprovalBrief') }}</h6>
+                            <span
+                                class="badge text-uppercase"
+                                :class="aiSummary.risk_level === 'high' ? 'bg-danger' : (aiSummary.risk_level === 'medium' ? 'bg-warning text-dark' : 'bg-success')"
+                            >
+                                {{ aiSummary.risk_level }} risk
+                            </span>
+                        </div>
+                        <p class="small fw-semibold text-dark mb-2">{{ aiSummary.headline }}</p>
+                        <ul v-if="aiSummary.bullets.length > 1" class="small text-muted mb-0 ps-3">
+                            <li v-for="(bullet, bIdx) in aiSummary.bullets.slice(1)" :key="bIdx" class="mb-1">{{ bullet }}</li>
+                        </ul>
+                    </div>
+                </div>
+
                 <div v-if="requisition.status === 'Approved' && ['finance', 'admin'].includes(currentUser.role)" class="card border-0 shadow-sm mb-4 border-top border-dark border-3 bg-light">
                     <div class="card-body p-4">
                         <h6 class="fw-bold text-dark mb-2"><i class="fa-solid fa-building-circle-check me-2"></i>Assign Vendor & Generate PO</h6>
@@ -550,7 +710,7 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                             <button @click="updateStatus('Approved')" class="btn btn-success flex-grow-1 fw-bold" :disabled="isProcessing"><span v-if="isProcessing" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-check me-1"></i> Approve</button>
                             <button @click="showRejectInput = true" class="btn btn-outline-danger flex-grow-1 fw-bold" :disabled="isProcessing"><i class="fa-solid fa-xmark me-1"></i> Reject</button>
                         </div>
-                        <div v-else class="animate__animated animate__fadeIn">
+                        <div v-else>
                             <label class="form-label small fw-bold text-danger">Reason for Rejection</label>
                             <textarea v-model="rejectReason" class="form-control mb-3" rows="3" placeholder="Explain why this was rejected..." required></textarea>
                             <div class="d-flex gap-2">
@@ -561,10 +721,10 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                     </div>
                 </div>
 
-                <div v-if="['Approved', 'PO Created', 'Received', 'Processing Payment', 'Partially Paid', 'Paid', 'Payment Failed', 'Reconciled'].includes(requisition.status) && ['finance', 'admin', 'manager'].includes(currentUser.role)" class="card border-0 shadow-sm mb-4 border-top border-dark border-3">
+                <div v-if="['Approved', 'PO Created', 'Received', 'Processing Payment', 'Partially Paid', 'Paid', 'Payment Failed', 'Reconciled'].includes(requisition.status) && ['finance', 'admin'].includes(currentUser.role)" class="card border-0 shadow-sm mb-4 border-top border-dark border-3">
                     <div class="card-body p-4">
                         <div v-if="requisition.status === 'Reconciled'" class="alert alert-success border-0 mb-0 text-start shadow-sm bg-success bg-opacity-25">
-                            <div class="d-flex align-items-center mb-3 border-bottom border-success border-opacity-50 pb-3"><div class="bg-success text-white rounded-circle d-flex justify-content-center align-items-center me-3" style="width: 42px; height: 42px;"><i class="fa-solid fa-shield-check fs-5"></i></div><div><h6 class="fw-bold text-success mb-0">Fully Reconciled</h6><span class="small text-dark">Verified against Bank Statements.</span></div></div>
+                            <div class="d-flex align-items-center mb-3 border-bottom border-success border-opacity-50 pb-3"><div class="bg-success text-white rounded-circle d-flex justify-content-center align-items-center me-3 flex-shrink-0" style="width: 42px; height: 42px;"><i class="fa-solid fa-shield-halved fs-5"></i></div><div><h6 class="fw-bold text-success mb-0">Fully Reconciled</h6><span class="small text-dark">Verified against Bank Statements.</span></div></div>
                             <div class="small text-dark"><div class="d-flex justify-content-between mb-2"><span class="text-muted fw-bold">Reconciled By:</span><span class="fw-bold">{{ requisition.reconciled_by }}</span></div><div class="d-flex justify-content-between mb-2"><span class="text-muted fw-bold">Date:</span><span class="fw-bold">{{ requisition.reconciled_at ? formatDate(requisition.reconciled_at) : 'N/A' }}</span></div></div>
                         </div>
 
@@ -607,16 +767,33 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                                             <span class="small opacity-75 d-block">{{ requisition.vendor_bank_code }} - {{ requisition.vendor_account_number }}</span>
                                         </div>
                                     </div>
-                                    <button @click="downloadSecureFile('invoice')" class="btn btn-sm btn-success" :disabled="isDownloadingFile">
-                                        <span v-if="isDownloadingFile" class="spinner-border spinner-border-sm me-1"></span>
-                                        <i v-else class="fa-solid fa-lock me-1"></i> View
-                                    </button>
+                                    <div class="d-flex gap-1">
+                                        <button @click="openFilePreview('invoice')" class="btn btn-sm btn-outline-success">
+                                            <i class="fa-regular fa-eye me-1"></i> Preview
+                                        </button>
+                                        <button @click="downloadSecureFile('invoice')" class="btn btn-sm btn-success" :disabled="isDownloadingFile">
+                                            <span v-if="isDownloadingFile" class="spinner-border spinner-border-sm me-1"></span>
+                                            <i v-else class="fa-solid fa-lock me-1"></i> Download
+                                        </button>
+                                    </div>
                                 </div>
                                 <div v-else class="d-flex flex-column gap-2 mt-2">
-                                    <div class="input-group input-group-sm"><span class="input-group-text bg-light text-muted fw-bold" style="width: 140px;">Invoice Total</span><input type="number" v-model="invoiceAmountInput" class="form-control" placeholder="0.00" step="0.01"></div>
-                                    <div class="input-group input-group-sm"><span class="input-group-text bg-light text-muted fw-bold" style="width: 140px;">Bank Code</span><select v-model="bankCodeInput" class="form-select"><option value="" disabled>Select Bank...</option><option v-for="bank in indonesianBanks" :key="bank.code" :value="bank.code">{{ bank.name }}</option></select></div>
-                                    <div class="input-group input-group-sm"><span class="input-group-text bg-light text-muted fw-bold" style="width: 140px;">Account Num</span><input type="text" v-model="accountNumberInput" class="form-control" placeholder="e.g. 1234567890"></div>
-                                    <div class="input-group input-group-sm"><span class="input-group-text bg-light text-muted fw-bold" style="width: 140px;">Account Name</span><input type="text" v-model="accountNameInput" class="form-control" placeholder="Vendor Entity Name"></div>
+                                    <div>
+                                        <label class="form-label small fw-bold text-muted mb-1">Invoice Total</label>
+                                        <input type="number" v-model="invoiceAmountInput" class="form-control form-control-sm" placeholder="0.00" step="0.01" min="0.01">
+                                    </div>
+                                    <div>
+                                        <label class="form-label small fw-bold text-muted mb-1">Bank Code</label>
+                                        <select v-model="bankCodeInput" class="form-select form-select-sm"><option value="" disabled>Select Bank...</option><option v-for="bank in indonesianBanks" :key="bank.code" :value="bank.code">{{ bank.name }}</option></select>
+                                    </div>
+                                    <div>
+                                        <label class="form-label small fw-bold text-muted mb-1">Account Number</label>
+                                        <input type="text" v-model="accountNumberInput" class="form-control form-control-sm" placeholder="e.g. 1234567890">
+                                    </div>
+                                    <div>
+                                        <label class="form-label small fw-bold text-muted mb-1">Account Name</label>
+                                        <input type="text" v-model="accountNameInput" class="form-control form-control-sm" placeholder="Vendor Entity Name">
+                                    </div>
                                     
                                     <div class="input-group input-group-sm mt-2 position-relative">
                                         <input type="file" id="invoiceUpload" @change="handleInvoiceSelect" class="form-control" accept=".pdf,.jpg,.png" :disabled="isAiScanning">
@@ -632,12 +809,43 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                                         </div>
                                     </div>
 
+                                    <div v-if="ocrLowConfidenceFields.length > 0" class="alert alert-warning py-2 px-2 mb-0 small mt-2">
+                                        <i class="fa-solid fa-triangle-exclamation me-1"></i>
+                                        Low OCR confidence on: <strong>{{ ocrLowConfidenceFields.join(', ') }}</strong> — please verify before locking.
+                                    </div>
+
+                                    <div v-if="ocrExtractedLines.length > 0" class="border rounded bg-light p-2 mt-2">
+                                        <div class="d-flex justify-content-between align-items-center mb-1">
+                                            <span class="small fw-bold text-dark"><i class="fa-solid fa-robot text-primary me-1"></i>OCR Extracted Lines ({{ ocrExtractedLines.length }})</span>
+                                            <span v-if="ocrConfidences.amount !== undefined" class="badge bg-white text-secondary border">Total conf: {{ Math.round(ocrConfidences.amount * 100) }}%</span>
+                                        </div>
+                                        <div
+                                            v-for="(line, lIdx) in ocrExtractedLines"
+                                            :key="lIdx"
+                                            class="p-2 rounded mb-1 small border"
+                                            :class="line.needs_review ? 'bg-warning bg-opacity-25 border-warning' : 'bg-white'"
+                                        >
+                                            <div class="d-flex justify-content-between align-items-center">
+                                                <span class="fw-bold text-truncate" style="max-width: 170px;">{{ line.description }}</span>
+                                                <span class="badge" :class="line.needs_review ? 'bg-warning text-dark' : 'bg-success'">
+                                                    {{ Math.round(line.confidence * 100) }}%
+                                                </span>
+                                            </div>
+                                            <div class="text-muted" style="font-size: 0.72rem;">
+                                                Qty {{ line.qty }} × {{ line.unit_price.toLocaleString() }}
+                                                <span v-if="line.matched_po_line_name" class="text-primary fw-semibold d-block">
+                                                    ↔ PO Match: {{ line.matched_po_line_name }} ({{ Math.round((line.match_score || 0) * 100) }}%)
+                                                </span>
+                                            </div>
+                                        </div>
+                                    </div>
+
                                 </div>
                             </div>
 
                             <div v-if="canPay" class="mt-3">
                                 <div class="d-flex justify-content-between mb-2 small fw-bold"><span class="text-muted">Total Paid to Date:</span><span class="text-primary">Rp{{ Number(requisition.amount_paid || 0).toLocaleString() }}</span></div>
-                                <div class="input-group mb-3 shadow-sm"><span class="input-group-text bg-white text-dark fw-bold">Pay Now (Rp)</span><input type="number" v-model="partialPaymentAmount" class="form-control fw-bold text-end" step="1"></div>
+                                <div class="input-group mb-3 shadow-sm"><span class="input-group-text bg-white text-dark fw-bold">Pay Now (Rp)</span><input type="number" v-model="partialPaymentAmount" class="form-control fw-bold text-end" step="1" min="1"></div>
                                 <div v-if="hasVariance" class="alert alert-warning border-warning border-2 bg-warning bg-opacity-10 p-3 mb-3"><h6 class="fw-bold text-dark mb-1"><i class="fa-solid fa-triangle-exclamation text-warning me-2"></i>Price Variance Detected</h6><p class="small text-muted mb-2">The uploaded invoice amount differs from the requested total. Please provide a justification.</p><textarea v-model="paymentNotes" class="form-control border-warning shadow-sm bg-white" rows="2" placeholder="Explain the price difference..." required></textarea></div>
                                 <button @click="updateStatus('Processing Payment')" class="btn btn-primary w-100 fw-bold py-3 text-white transition-all shadow-sm" :disabled="isProcessing || !canSubmitPayment"><span v-if="isProcessing" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-money-bill-transfer me-2"></i> Initiate Transfer to {{ requisition.vendor_bank_code }}</button>
                             </div>
@@ -650,6 +858,22 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                     <div class="card-body p-4">
                         <h6 class="fw-bold mb-2" :class="requisition.status === 'Rejected' ? 'text-danger' : 'text-success'"><i class="fa-solid me-2" :class="requisition.status === 'Rejected' ? 'fa-circle-exclamation' : 'fa-comment-dots'"></i>{{ requisition.status === 'Rejected' ? 'Rejection Notes' : 'Approval & Payment Notes' }}</h6>
                         <p class="small mb-0 text-dark">{{ requisition.reason }}</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <!-- Inline Attachment Preview Modal -->
+        <div v-if="previewUrl" class="modal-backdrop fade show" style="opacity: 0.6;"></div>
+        <div v-if="previewUrl" class="modal d-block" tabindex="-1" @click.self="closeFilePreview">
+            <div class="modal-dialog modal-xl modal-dialog-centered">
+                <div class="modal-content border-0 shadow-lg rounded-4 overflow-hidden">
+                    <div class="modal-header bg-dark text-white">
+                        <h5 class="modal-title fw-bold">Document Preview</h5>
+                        <button type="button" class="btn-close btn-close-white" @click="closeFilePreview"></button>
+                    </div>
+                    <div class="modal-body p-0 bg-light text-center" style="height: 75vh;">
+                        <iframe v-if="previewMime.includes('pdf')" :src="previewUrl" class="w-100 h-100 border-0"></iframe>
+                        <img v-else :src="previewUrl" alt="Attachment preview" class="img-fluid h-100" style="object-fit: contain;" />
                     </div>
                 </div>
             </div>

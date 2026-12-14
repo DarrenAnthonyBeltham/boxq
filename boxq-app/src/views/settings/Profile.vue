@@ -1,8 +1,17 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue';
+import { ref, reactive, onMounted, computed } from 'vue';
+import { useRouter } from 'vue-router';
+import { useToast } from 'vue-toastification';
 import axios from 'axios';
-import api from '../../services/api';
+import api, { API_ORIGIN } from '../../services/api';
+import { useAuthStore } from '../../stores/auth';
+import { useI18n } from '../../i18n';
 import MainLayout from '../../layouts/MainLayout.vue';
+
+const router = useRouter();
+const toast = useToast();
+const authStore = useAuthStore();
+const { t } = useI18n();
 
 const currentUser = ref({
     name: '',
@@ -31,21 +40,35 @@ onMounted(() => {
     }
 });
 
+const avatarSrc = computed(() => {
+    if (!currentUser.value.avatar) return '';
+    return currentUser.value.avatar.startsWith('http')
+        ? currentUser.value.avatar
+        : `${API_ORIGIN}${currentUser.value.avatar}`;
+});
+
+const passwordsMatch = computed(() =>
+    passwordForm.new_password.length >= 8 && passwordForm.new_password === passwordForm.new_password_confirmation
+);
+
 const updatePassword = async () => {
+    if (!passwordsMatch.value) {
+        passError.value = 'New password and confirmation must match (min 8 characters).';
+        return;
+    }
     isSubmittingPassword.value = true;
     passSuccess.value = '';
     passError.value = '';
 
     try {
         await api.put('/user/password', passwordForm);
-        passSuccess.value = 'Your password has been successfully updated.';
-        passwordForm.current_password = '';
-        passwordForm.new_password = '';
-        passwordForm.new_password_confirmation = '';
+        toast.success('Password updated! Please sign in again with your new password.');
+        authStore.clearAuth();
+        router.push('/login');
     } catch (error) {
         if (axios.isAxiosError(error) && error.response?.status === 422) {
-            passError.value = error.response.data.errors?.current_password?.[0] 
-                || error.response.data.errors?.new_password?.[0] 
+            passError.value = error.response.data.errors?.current_password?.[0]
+                || error.response.data.errors?.new_password?.[0]
                 || 'Invalid input provided.';
         } else {
             passError.value = 'A server error occurred. Please try again later.';
@@ -76,12 +99,16 @@ const handleFileUpload = async (event: Event) => {
         });
         
         currentUser.value = response.data.user;
-        localStorage.setItem('user', JSON.stringify(response.data.user));
-        
+        if (authStore.token) {
+            authStore.setAuth(response.data.user, authStore.token);
+        } else {
+            localStorage.setItem('user', JSON.stringify(response.data.user));
+        }
+
         window.dispatchEvent(new Event('user-updated'));
-        
-    } catch (error) {
-        alert("Failed to upload image. Must be a jpeg/png under 2MB.");
+        toast.success('Profile avatar updated.');
+    } catch {
+        toast.error('Failed to upload image. Must be a JPEG/PNG under 2MB.');
     } finally {
         isUploading.value = false;
         if (fileInput.value) fileInput.value.value = ''; 
@@ -96,7 +123,7 @@ export default { name: 'ProfileView' }
 <template>
     <MainLayout>
         <div class="mb-4">
-            <h3 class="fw-bold text-dark mb-1">My Profile</h3>
+            <h3 class="fw-bold text-dark mb-1">{{ t('header.myProfile', 'My Profile') }}</h3>
             <p class="text-muted mb-0">Manage your personal identity and security credentials.</p>
         </div>
 
@@ -105,7 +132,7 @@ export default { name: 'ProfileView' }
                 <div class="card border-0 shadow-sm text-center p-4">
                     <div class="position-relative d-inline-block mx-auto mb-3" @click="triggerFileUpload" style="cursor: pointer;">
                         <input type="file" class="d-none" ref="fileInput" accept="image/*" @change="handleFileUpload">
-                        <img v-if="currentUser.avatar" :src="`http://127.0.0.1:8000${currentUser.avatar}`" class="rounded-circle object-fit-cover shadow-sm" style="width: 120px; height: 120px; border: 4px solid white;">
+                        <img v-if="avatarSrc" :src="avatarSrc" alt="User avatar" width="120" height="120" class="rounded-circle object-fit-cover shadow-sm" style="width: 120px; height: 120px; border: 4px solid white;">
                         <div v-else class="bg-secondary bg-opacity-10 rounded-circle d-flex align-items-center justify-content-center shadow-sm" style="width: 120px; height: 120px; border: 4px solid white;">
                             <span class="fs-1 fw-bold text-secondary">
                                 {{ currentUser.name ? currentUser.name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase() : '' }}
@@ -152,7 +179,7 @@ export default { name: 'ProfileView' }
                             </div>
                         </div>
                         <div class="d-flex justify-content-end">
-                            <button type="submit" class="btn btn-dark px-4" :disabled="isSubmittingPassword || !passwordForm.current_password || !passwordForm.new_password">
+                            <button type="submit" class="btn btn-dark px-4" :disabled="isSubmittingPassword || !passwordForm.current_password || !passwordsMatch">
                                 <span v-if="isSubmittingPassword" class="spinner-border spinner-border-sm me-2" role="status"></span>
                                 Update Password
                             </button>

@@ -1,0 +1,16 @@
+{
+  "name": "BoxQ Procurement Platform",
+  "short_name": "BoxQ",
+  "description": "End-to-end procurement controls, sourcing, 3-way matching, and spend analytics.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1e1e2d",
+  "theme_color": "#0d6efd",
+  "icons": [
+    {
+      "src": "/favicon.ico",
+      "sizes": "64x64 32x32 24x24 16x16",
+      "type": "image/x-icon"
+    }
+  ]
+}

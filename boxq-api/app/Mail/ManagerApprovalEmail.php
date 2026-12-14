@@ -15,8 +15,11 @@ class ManagerApprovalEmail extends Mailable
     use Queueable, SerializesModels;
 
     public Requisition $requisition;
+
     public ?User $approver;
+
     public string $approveLink;
+
     public string $rejectLink;
 
     public function __construct(Requisition $requisition, ?User $approver = null)

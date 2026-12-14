@@ -2,22 +2,21 @@
 
 namespace Tests\Feature;
 
-use App\Models\AuditLog;
-use App\Models\GoodsReceipt;
-use App\Models\Notification;
 use App\Models\Payment;
 use App\Models\PersonalAccessToken;
-use App\Models\PurchaseOrder;
 use App\Models\Requisition;
 use App\Models\User;
 use App\Models\Vendor;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
+use Tests\Concerns\CleansMongoCollections;
 use Tests\TestCase;
 
 class ProcurementAndVendorTest extends TestCase
 {
+    use CleansMongoCollections;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -30,19 +29,6 @@ class ProcurementAndVendorTest extends TestCase
     {
         $this->cleanCollections();
         parent::tearDown();
-    }
-
-    private function cleanCollections(): void
-    {
-        User::query()->delete();
-        PersonalAccessToken::query()->delete();
-        Requisition::query()->delete();
-        Vendor::query()->delete();
-        PurchaseOrder::query()->delete();
-        GoodsReceipt::query()->delete();
-        Payment::query()->delete();
-        AuditLog::query()->delete();
-        Notification::query()->delete();
     }
 
     private function createUser(string $role, string $email): User
@@ -61,6 +47,7 @@ class ProcurementAndVendorTest extends TestCase
     private function tokenFor(User $user): string
     {
         $plain = $user->generateTokenString();
+        /** @var PersonalAccessToken $token */
         $token = $user->tokens()->create([
             'name' => 'api',
             'token' => hash('sha256', $plain),

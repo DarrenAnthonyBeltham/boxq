@@ -4,6 +4,7 @@ namespace App\Policies;
 
 use App\Models\Requisition;
 use App\Models\User;
+use App\Services\RequisitionWorkflowService;
 
 class RequisitionPolicy
 {
@@ -14,7 +15,7 @@ class RequisitionPolicy
 
     public function view(User $user, Requisition $requisition): bool
     {
-        if ($user->isAdmin() || $user->isFinance()) {
+        if ($user->isAdmin() || $user->isFinance() || $user->isVp()) {
             return true;
         }
 
@@ -109,7 +110,7 @@ class RequisitionPolicy
 
     public function viewSensitive(User $user, Requisition $requisition): bool
     {
-        if ($user->isAdmin() || $user->isFinance()) {
+        if ($user->isAdmin() || $user->isFinance() || $user->isVp()) {
             return true;
         }
 
@@ -137,23 +138,7 @@ class RequisitionPolicy
 
     private function canActOnStage(User $user, Requisition $requisition): bool
     {
-        if (! $requisition->isPending()) {
-            return false;
-        }
-
-        if ($user->isAdmin()) {
-            return true;
-        }
-
-        if ($this->owns($user, $requisition)) {
-            return false;
-        }
-
-        return match ($requisition->approval_stage) {
-            'Manager' => $user->isManager() && $this->managesDepartment($user, $requisition->department),
-            'Finance Director' => $user->isFinance(),
-            default => false,
-        };
+        return app(RequisitionWorkflowService::class)->canAct($user, $requisition);
     }
 
     private function owns(User $user, Requisition $requisition): bool

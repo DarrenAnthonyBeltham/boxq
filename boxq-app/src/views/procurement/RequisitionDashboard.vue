@@ -1,9 +1,14 @@
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue';
+import { ref, onMounted, watch, computed } from 'vue';
 import { useRouter } from 'vue-router';
 import { useToast } from 'vue-toastification';
 import api from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import PaginationBar from '../../components/PaginationBar.vue';
+import { useAuthStore } from '../../stores/auth';
+import { useI18n } from '../../i18n';
+import { promptDialog } from '../../composables/useDialog';
+import { formatShortId, getRequisitionStatusBadge } from '../../utils/formatting';
 
 interface Item {
     name: string;
@@ -13,7 +18,7 @@ interface Item {
 
 interface Requisition {
     _id: string;
-    id: number;
+    id: string;
     requester: string;
     department: string;
     items: Item[];
@@ -23,140 +28,288 @@ interface Requisition {
     created_at: string;
 }
 
-interface PaginationData {
-    current_page: number;
-    last_page: number;
-    total: number;
-    per_page: number;
+interface SavedFilter {
+    id?: string;
+    _id?: string;
+    name: string;
+    filters: { search?: string; status?: string };
+}
+
+interface OnboardingState {
+    dismissed: boolean;
+    completed?: number;
+    total?: number;
+    steps: { key: string; title: string; route: string; done: boolean }[];
+}
+
+interface VendorOption {
+    id?: string;
+    _id?: string;
+    name: string;
 }
 
 const router = useRouter();
 const toast = useToast();
+const authStore = useAuthStore();
+const { t } = useI18n();
+
+const canBulkApprove = computed(() => ['manager', 'vp', 'finance', 'admin'].includes(authStore.userRole));
+const canBulkAssign = computed(() => ['finance', 'admin'].includes(authStore.userRole));
 
 const requisitions = ref<Requisition[]>([]);
+const savedFilters = ref<SavedFilter[]>([]);
+const onboarding = ref<OnboardingState | null>(null);
+const vendors = ref<VendorOption[]>([]);
 const loading = ref(true);
 
 const searchQuery = ref('');
 const statusFilter = ref('');
-const pagination = ref<PaginationData>({
-    current_page: 1,
-    last_page: 1,
-    total: 0,
-    per_page: 15
-});
+const pagination = ref({ current_page: 1, last_page: 1, total: 0, per_page: 15 });
+
+const selectedIds = ref<string[]>([]);
+const bulkVendorId = ref('');
+const bulkBusy = ref(false);
 
 let searchTimeout: ReturnType<typeof setTimeout> | null = null;
+
+const reqId = (r: Requisition) => String(r._id || r.id);
 
 const fetchRequisitions = async (page = 1) => {
     loading.value = true;
     try {
         const response = await api.get('/requisitions', {
-            params: {
-                page: page,
-                search: searchQuery.value,
-                status: statusFilter.value
-            }
+            params: { page, search: searchQuery.value, status: statusFilter.value },
         });
-        
-        requisitions.value = response.data.data;
+        requisitions.value = response.data.data || [];
         const meta = response.data.meta || response.data;
         pagination.value = {
             current_page: meta.current_page ?? 1,
             last_page: meta.last_page ?? 1,
             total: meta.total ?? requisitions.value.length,
-            per_page: meta.per_page ?? 15
+            per_page: meta.per_page ?? 15,
         };
-    } catch (error) {
-        toast.error("Failed to load requisitions.");
+    } catch {
+        toast.error('Failed to load requisitions.');
     } finally {
         loading.value = false;
     }
 };
 
+const fetchExtras = async () => {
+    try {
+        const [fRes, oRes] = await Promise.all([
+            api.get('/saved-filters', { params: { resource: 'requisitions' } }),
+            api.get('/onboarding'),
+        ]);
+        savedFilters.value = fRes.data || [];
+        onboarding.value = oRes.data;
+        if (canBulkAssign.value) {
+            const vRes = await api.get('/vendors', { params: { all: 1 } });
+            vendors.value = Array.isArray(vRes.data) ? vRes.data : (vRes.data.data || []);
+        }
+    } catch {
+        // Non-fatal
+    }
+};
+
+const saveCurrentFilter = async () => {
+    const name = await promptDialog({
+        title: 'Save Current Filter',
+        message: 'Name this search and status filter so you can re-apply it in one click.',
+        placeholder: 'e.g. Pending Approvals',
+        confirmText: 'Save Filter',
+    });
+    if (!name?.trim()) return;
+    try {
+        await api.post('/saved-filters', {
+            resource: 'requisitions',
+            name: name.trim(),
+            filters: { search: searchQuery.value, status: statusFilter.value },
+        });
+        toast.success('Filter saved.');
+        await fetchExtras();
+    } catch {
+        toast.error('Failed to save filter.');
+    }
+};
+
+const applySavedFilter = (f: SavedFilter) => {
+    searchQuery.value = f.filters?.search || '';
+    statusFilter.value = f.filters?.status || '';
+    fetchRequisitions(1);
+};
+
+const dismissOnboarding = async () => {
+    await api.post('/onboarding/dismiss').catch(() => {});
+    if (onboarding.value) onboarding.value.dismissed = true;
+};
+
+const toggleSelect = (id: string) => {
+    const idx = selectedIds.value.indexOf(id);
+    if (idx >= 0) selectedIds.value.splice(idx, 1);
+    else selectedIds.value.push(id);
+};
+
+const runBulkApprove = async () => {
+    if (selectedIds.value.length === 0) return;
+    bulkBusy.value = true;
+    try {
+        const res = await api.post('/requisitions/bulk-approve', { ids: selectedIds.value });
+        toast.success(`Approved ${res.data.succeeded.length} request(s).${res.data.failed.length ? ` ${res.data.failed.length} skipped.` : ''}`);
+        selectedIds.value = [];
+        await fetchRequisitions(pagination.value.current_page);
+    } catch {
+        toast.error('Bulk approval failed.');
+    } finally {
+        bulkBusy.value = false;
+    }
+};
+
+const runBulkAssignVendor = async () => {
+    if (selectedIds.value.length === 0 || !bulkVendorId.value) return;
+    bulkBusy.value = true;
+    try {
+        const res = await api.post('/requisitions/bulk-assign-vendor', {
+            ids: selectedIds.value,
+            vendor_id: bulkVendorId.value,
+        });
+        toast.success(`Created ${res.data.succeeded.length} PO(s).${res.data.failed.length ? ` ${res.data.failed.length} skipped.` : ''}`);
+        selectedIds.value = [];
+        bulkVendorId.value = '';
+        await fetchRequisitions(pagination.value.current_page);
+    } catch {
+        toast.error('Bulk vendor assignment failed.');
+    } finally {
+        bulkBusy.value = false;
+    }
+};
+
 onMounted(() => {
-    fetchRequisitions();
+    fetchRequisitions(1);
+    fetchExtras();
 });
 
 watch(searchQuery, () => {
     if (searchTimeout) clearTimeout(searchTimeout);
-    searchTimeout = setTimeout(() => {
-        fetchRequisitions(1);
-    }, 500);
+    searchTimeout = setTimeout(() => fetchRequisitions(1), 400);
 });
 
-const onStatusChange = () => {
-    fetchRequisitions(1);
-};
+const viewDetails = (id: string) => router.push(`/requisition/${id}`);
 
-const goToPage = (page: number) => {
-    if (page >= 1 && page <= pagination.value.last_page) {
-        fetchRequisitions(page);
-    }
-};
+const getStatusBadge = (status: string) => getRequisitionStatusBadge(status);
 
-const viewDetails = (id: string | number) => {
-    router.push(`/requisition/${id}`);
-};
-
-const getStatusBadge = (status: string) => {
-    const map: Record<string, string> = {
-        'Approved': 'bg-success',
-        'Draft': 'bg-secondary',
-        'Pending': 'bg-warning text-dark',
-        'Rejected': 'bg-danger',
-        'PO Created': 'bg-info text-dark',
-        'Received': 'bg-primary',
-        'Processing Payment': 'bg-secondary text-white',
-        'Paid': 'bg-primary text-white',
-        'Reconciled': 'bg-secondary text-white'
-    };
-    return map[status] || 'bg-light text-dark border';
-};
-
-const formatDate = (dateString: string) => {
-    const date = new Date(dateString);
-    return date.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' });
-};
-
-const formatId = (id: string | number) => {
-    const str = String(id);
-    return '#' + str.slice(-6).toUpperCase();
-};
+const formatDate = (dateString: string) =>
+    new Date(dateString).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' });
+const formatId = (id: string) => '#' + formatShortId(id);
 </script>
 
-<script lang="ts"> export default { name: 'RequisitionDashboard' } </script>
+<script lang="ts">
+export default { name: 'RequisitionDashboard' };
+</script>
 
 <template>
     <MainLayout>
-        <div class="mb-4">
-            <h3 class="fw-bold text-dark mb-1">Overview</h3>
-            <p class="text-muted mb-0">Track and manage recent requests.</p>
+        <div class="mb-4 d-flex justify-content-between align-items-center flex-wrap gap-2">
+            <div>
+                <h3 class="fw-bold text-dark mb-1">{{ t('dashboard.title', 'Overview') }}</h3>
+                <p class="text-muted mb-0">{{ t('dashboard.subtitle', 'Track, bulk-process, and manage purchase requests.') }}</p>
+            </div>
+            <router-link to="/create" class="btn btn-dark fw-bold shadow-sm px-4">
+                <i class="fa-solid fa-plus me-2"></i>{{ t('dashboard.newRequest', 'New Request') }}
+            </router-link>
+        </div>
+
+        <!-- Role-Aware Onboarding Checklist -->
+        <div
+            v-if="onboarding && !onboarding.dismissed && onboarding.steps.some(s => !s.done)"
+            class="card border-0 shadow-sm mb-4 border-start border-primary border-4"
+        >
+            <div class="card-body p-3 px-4">
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <div class="fw-bold text-dark small">
+                        <i class="fa-solid fa-rocket text-primary me-2"></i>
+                        Getting Started ({{ onboarding.completed }}/{{ onboarding.total }} completed)
+                    </div>
+                    <button @click="dismissOnboarding" class="btn btn-sm btn-link text-muted text-decoration-none p-0">Dismiss</button>
+                </div>
+                <div class="d-flex flex-wrap gap-2">
+                    <router-link
+                        v-for="step in onboarding.steps"
+                        :key="step.key"
+                        :to="step.route"
+                        class="badge text-decoration-none p-2 px-3"
+                        :class="step.done ? 'bg-success bg-opacity-10 text-success' : 'bg-light text-dark border'"
+                    >
+                        <i class="fa-solid me-1" :class="step.done ? 'fa-check-circle' : 'fa-circle-dot text-primary'"></i>
+                        {{ step.title }}
+                    </router-link>
+                </div>
+            </div>
+        </div>
+
+        <!-- Bulk Action Bar -->
+        <div v-if="selectedIds.length > 0 && (canBulkApprove || canBulkAssign)" class="alert alert-dark d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 py-2 px-3 shadow-sm">
+            <span class="fw-bold small">{{ selectedIds.length }} requisition(s) selected</span>
+            <div class="d-flex gap-2 align-items-center flex-wrap">
+                <button v-if="canBulkApprove" @click="runBulkApprove" class="btn btn-success btn-sm fw-bold" :disabled="bulkBusy">
+                    <i class="fa-solid fa-check-double me-1"></i>{{ t('dashboard.bulkApprove', 'Bulk Approve') }}
+                </button>
+                <div v-if="canBulkAssign" class="input-group input-group-sm" style="width: 260px;">
+                    <select v-model="bulkVendorId" class="form-select">
+                        <option value="" disabled>Bulk assign vendor...</option>
+                        <option v-for="v in vendors" :key="v.id || v._id" :value="v.id || v._id">{{ v.name }}</option>
+                    </select>
+                    <button @click="runBulkAssignVendor" class="btn btn-primary fw-bold" :disabled="bulkBusy || !bulkVendorId">Assign</button>
+                </div>
+                <button @click="selectedIds = []" class="btn btn-outline-light btn-sm">Clear</button>
+            </div>
         </div>
 
         <div class="card border-0 shadow-sm rounded-3 overflow-hidden">
-            <div class="card-header bg-white border-bottom p-3 d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3">
-                <div class="input-group" style="max-width: 350px;">
-                    <span class="input-group-text bg-light border-end-0"><i class="fa-solid fa-magnifying-glass text-muted"></i></span>
-                    <input v-model="searchQuery" type="text" class="form-control border-start-0 bg-light" placeholder="Search by name, dept, or details...">
+            <div class="card-header bg-white border-bottom p-3">
+                <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-2">
+                    <div class="input-group" style="max-width: 350px;">
+                        <span class="input-group-text bg-light border-end-0"><i class="fa-solid fa-magnifying-glass text-muted"></i></span>
+                        <input v-model="searchQuery" type="text" class="form-control border-start-0 bg-light" :placeholder="t('dashboard.searchPlaceholder', 'Search by name, dept, or details...')">
+                    </div>
+
+                    <div class="d-flex gap-2 align-items-center">
+                        <select v-model="statusFilter" @change="fetchRequisitions(1)" class="form-select bg-light" style="max-width: 200px;">
+                            <option value="">{{ t('dashboard.allStatuses', 'All Statuses') }}</option>
+                            <option value="Draft">Draft</option>
+                            <option value="Pending">Pending</option>
+                            <option value="Approved">Approved</option>
+                            <option value="PO Created">PO Created</option>
+                            <option value="Received">Received</option>
+                            <option value="Processing Payment">Processing Payment</option>
+                            <option value="Paid">Paid</option>
+                            <option value="Reconciled">Reconciled</option>
+                            <option value="Rejected">Rejected</option>
+                        </select>
+                        <button @click="saveCurrentFilter" class="btn btn-outline-secondary btn-sm text-nowrap" title="Save current filter" aria-label="Save current filter">
+                            <i class="fa-solid fa-bookmark" aria-hidden="true"></i>
+                        </button>
+                    </div>
                 </div>
-                
-                <select v-model="statusFilter" @change="onStatusChange" class="form-select bg-light" style="max-width: 200px;">
-                    <option value="">All Statuses</option>
-                    <option value="Draft">Draft</option>
-                    <option value="Pending">Pending</option>
-                    <option value="Approved">Approved</option>
-                    <option value="PO Created">PO Created</option>
-                    <option value="Processing Payment">Processing Payment</option>
-                    <option value="Paid">Paid</option>
-                    <option value="Reconciled">Reconciled</option>
-                    <option value="Rejected">Rejected</option>
-                </select>
+
+                <div v-if="savedFilters.length > 0" class="d-flex flex-wrap gap-1 mt-2 pt-2 border-top small align-items-center">
+                    <span class="text-muted fw-bold me-1">Saved:</span>
+                    <button
+                        v-for="f in savedFilters"
+                        :key="f.id || f._id"
+                        class="btn btn-sm btn-light border rounded-pill py-0 px-2"
+                        @click="applySavedFilter(f)"
+                    >
+                        {{ f.name }}
+                    </button>
+                </div>
             </div>
 
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
-                    <thead class="bg-light text-muted small fw-bold text-uppercase" style="letter-spacing: 0.5px;">
+                    <thead class="bg-light text-muted small fw-bold text-uppercase">
                         <tr>
+                            <th v-if="canBulkApprove || canBulkAssign" class="py-3 ps-4 border-0" style="width: 36px;"></th>
                             <th class="py-3 px-4 border-0">ID</th>
                             <th class="py-3 border-0">Requester</th>
                             <th class="py-3 border-0">Department</th>
@@ -168,36 +321,51 @@ const formatId = (id: string | number) => {
                         </tr>
                     </thead>
                     <tbody v-if="loading">
-                        <tr><td colspan="8" class="text-center py-5"><div class="spinner-border text-primary" role="status"></div></td></tr>
+                        <tr><td colspan="9" class="text-center py-5"><div class="spinner-border text-primary"></div></td></tr>
                     </tbody>
                     <tbody v-else-if="requisitions.length === 0">
-                        <tr><td colspan="8" class="text-center py-5 text-muted">No requests found matching your criteria.</td></tr>
+                        <tr><td colspan="9" class="text-center py-5 text-muted">{{ t('dashboard.noRequests') }}</td></tr>
                     </tbody>
-                    <tbody v-else class="border-top-0">
-                        <tr v-for="req in requisitions" :key="req._id || req.id" class="border-bottom">
-                            <td class="px-4 py-3"><span class="text-primary fw-bold">{{ formatId(req._id || req.id) }}</span></td>
+                    <tbody v-else>
+                        <tr v-for="req in requisitions" :key="reqId(req)" class="border-bottom">
+                            <td v-if="canBulkApprove || canBulkAssign" class="ps-4">
+                                <input
+                                    type="checkbox"
+                                    class="form-check-input"
+                                    :checked="selectedIds.includes(reqId(req))"
+                                    @change="toggleSelect(reqId(req))"
+                                >
+                            </td>
+                            <td class="px-4 py-3">
+                                <router-link :to="`/requisition/${reqId(req)}`" class="text-primary fw-bold font-monospace text-decoration-none">
+                                    {{ formatId(reqId(req)) }}
+                                </router-link>
+                            </td>
                             <td class="py-3 fw-bold text-dark">{{ req.requester }}</td>
                             <td class="py-3"><span class="badge border text-dark bg-white shadow-sm">{{ req.department }}</span></td>
                             <td class="py-3 text-center text-muted">{{ req.items ? req.items.length : 0 }}</td>
                             <td class="py-3 fw-bold text-dark">{{ req.currency === 'USD' ? '$' : 'Rp' }}{{ Number(req.total_price).toLocaleString() }}</td>
                             <td class="py-3"><span class="badge rounded-pill px-3 py-2 fw-medium" :class="getStatusBadge(req.status)">{{ req.status }}</span></td>
                             <td class="py-3 text-muted small">{{ formatDate(req.created_at) }}</td>
-                            <td class="px-4 py-3 text-end">
-                                <button v-if="req.status === 'Approved'" @click="viewDetails(req._id || req.id)" class="btn btn-primary btn-sm px-3 fw-bold shadow-sm">Process</button>
-                                <button v-else @click="viewDetails(req._id || req.id)" class="btn btn-light border btn-sm px-3 shadow-sm text-dark">View</button>
+                            <td class="px-4 py-3 text-end text-nowrap">
+                                <router-link v-if="req.status === 'Draft'" :to="`/create?id=${reqId(req)}`" class="btn btn-outline-primary btn-sm px-3 fw-bold shadow-sm me-1">
+                                    Edit Draft
+                                </router-link>
+                                <button v-else-if="req.status === 'Approved'" @click="viewDetails(reqId(req))" class="btn btn-primary btn-sm px-3 fw-bold shadow-sm">Process</button>
+                                <button v-else @click="viewDetails(reqId(req))" class="btn btn-light border btn-sm px-3 shadow-sm text-dark">{{ t('dashboard.view') }}</button>
                             </td>
                         </tr>
                     </tbody>
                 </table>
             </div>
-            
-            <div v-if="!loading && pagination.last_page > 1" class="card-footer bg-white border-top p-3 d-flex justify-content-between align-items-center">
-                <span class="text-muted small">Showing page <strong>{{ pagination.current_page }}</strong> of <strong>{{ pagination.last_page }}</strong> ({{ pagination.total }} total records)</span>
-                <div class="btn-group shadow-sm">
-                    <button @click="goToPage(pagination.current_page - 1)" class="btn btn-light border btn-sm" :disabled="pagination.current_page === 1"><i class="fa-solid fa-chevron-left"></i></button>
-                    <button @click="goToPage(pagination.current_page + 1)" class="btn btn-light border btn-sm" :disabled="pagination.current_page === pagination.last_page"><i class="fa-solid fa-chevron-right"></i></button>
-                </div>
-            </div>
+
+            <PaginationBar
+                v-if="!loading"
+                :current-page="pagination.current_page"
+                :last-page="pagination.last_page"
+                :total="pagination.total"
+                @change="fetchRequisitions"
+            />
         </div>
     </MainLayout>
 </template>

@@ -1,7 +1,11 @@
 <script setup lang="ts">
-import { ref, onMounted, computed, onUnmounted } from 'vue';
+import { ref, onMounted, computed, onUnmounted, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { useToast } from 'vue-toastification';
 import { useAuthStore } from '../stores/auth';
+import { NAV_ITEMS, canAccessRoles } from '../config/navigation';
+import { useI18n } from '../i18n';
+import CommandPalette from '../components/CommandPalette.vue';
 import api from '../services/api';
 
 interface User {
@@ -22,9 +26,26 @@ interface Notification {
 
 const route = useRoute();
 const router = useRouter();
+const toast = useToast();
 const authStore = useAuthStore();
+const { locale, setLocale, t } = useI18n();
+const paletteRef = ref<InstanceType<typeof CommandPalette> | null>(null);
+const mobileSidebarOpen = ref(false);
 
-const currentUser = ref<User>({ name: '', role: '', department: '' });
+const currentUser = computed<User>(() => ({
+    name: authStore.currentUser?.name || '',
+    role: authStore.currentUser?.role || '',
+    department: authStore.currentUser?.department || '',
+}));
+
+const mainNavItems = computed(() =>
+    NAV_ITEMS.filter(item => item.section === 'main' && canAccessRoles(currentUser.value.role, item.roles))
+);
+
+const adminNavItems = computed(() =>
+    NAV_ITEMS.filter(item => item.section === 'admin' && canAccessRoles(currentUser.value.role, item.roles))
+);
+
 const notifications = ref<Notification[]>([]);
 let notificationInterval: ReturnType<typeof setInterval> | null = null;
 
@@ -51,6 +72,22 @@ const closeMenus = (e: MouseEvent) => {
     }
 };
 
+const handleLayoutEscape = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+        showUserMenu.value = false;
+        showNotifMenu.value = false;
+        mobileSidebarOpen.value = false;
+    }
+};
+
+const pageTitle = computed(() => {
+    const matchedNav = NAV_ITEMS.find(item => item.to === route.path || (item.prefixMatch && route.path.startsWith(item.to) && item.to !== '/'));
+    if (matchedNav) {
+        return t(`nav.${matchedNav.label}`, matchedNav.label);
+    }
+    return route.name?.toString().replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) || '';
+});
+
 const fetchNotifications = async () => {
     try {
         const response = await api.get('/notifications');
@@ -64,22 +101,47 @@ const markAllAsRead = async () => {
         await api.post('/notifications/read');
         notifications.value = notifications.value.map(n => ({ ...n, is_read: true }));
         showNotifMenu.value = false;
-    } catch (error) {
+    } catch {
+        toast.error('Failed to mark notifications as read.');
     }
 };
 
-onMounted(() => {
+onMounted(async () => {
     document.addEventListener('click', closeMenus);
-    const userData = localStorage.getItem('user');
-    if (userData) {
-        currentUser.value = JSON.parse(userData);
+    window.addEventListener('keydown', handleLayoutEscape);
+    if (authStore.isAuthenticated) {
         fetchNotifications();
-        notificationInterval = setInterval(fetchNotifications, 15000); 
+        const userId = authStore.currentUser?.id || authStore.currentUser?._id;
+        const hasPusherKey = Boolean(import.meta.env.VITE_PUSHER_APP_KEY);
+
+        if (hasPusherKey && userId) {
+            try {
+                const { getEcho } = await import('../services/echo');
+                const echo = getEcho(authStore.token);
+                if (echo) {
+                    echo.private(`App.Models.User.${userId}`).listen('.notification.created', (payload: Notification) => {
+                        notifications.value = [payload, ...notifications.value].slice(0, 50);
+                        toast.info(`${payload.title}: ${payload.message}`);
+                    });
+                    notificationInterval = setInterval(fetchNotifications, 60000);
+                    return;
+                }
+            } catch {
+                // Fall back to polling if WebSocket client fails to initialize
+            }
+        }
+
+        notificationInterval = setInterval(fetchNotifications, 20000);
     }
+});
+
+watch(() => route.fullPath, () => {
+    mobileSidebarOpen.value = false;
 });
 
 onUnmounted(() => {
     document.removeEventListener('click', closeMenus);
+    window.removeEventListener('keydown', handleLayoutEscape);
     if (notificationInterval) {
         clearInterval(notificationInterval);
     }
@@ -116,20 +178,27 @@ const formatTime = (dateString: string) => {
 
 const handleNotificationClick = async (notif: Notification) => {
     showNotifMenu.value = false;
-    
+
     if (!notif.is_read) {
         try {
-            await api.post('/notifications/read');
-            notifications.value = notifications.value.map(n => ({ ...n, is_read: true }));
-        } catch (e) {}
+            await api.post('/notifications/read', { id: notif._id });
+            notifications.value = notifications.value.map(n =>
+                n._id === notif._id ? { ...n, is_read: true } : n
+            );
+        } catch {}
     }
 
-    const correctLink = notif.link.replace('/requisitions/', '/requisition/');
-    router.push(correctLink);
+    if (notif.link) {
+        const correctLink = notif.link.replace('/requisitions/', '/requisition/');
+        router.push(correctLink);
+    }
 };
 
 const handleLogout = async () => {
     showUserMenu.value = false;
+    if (import.meta.env.VITE_PUSHER_APP_KEY) {
+        import('../services/echo').then(({ disconnectEcho }) => disconnectEcho()).catch(() => undefined);
+    }
     await authStore.logout();
     router.push('/login');
 };
@@ -143,86 +212,65 @@ export default { name: 'MainLayout' }
 </script>
 
 <template>
-    <div class="d-flex" style="min-height: 100vh; background-color: #f4f6f9;">
-        <aside class="sidebar position-fixed top-0 bottom-0 d-flex flex-column" style="width: 260px; background-color: #1e1e2d; z-index: 1040;">
-            <div class="p-4 d-flex align-items-center mt-2">
-                <i class="fa-solid fa-box-open text-primary fs-2 me-3"></i>
-                <h3 class="fw-bold mb-0 text-white tracking-wide">BoxQ</h3>
+    <div class="d-flex boxq-app-shell">
+        <CommandPalette ref="paletteRef" />
+
+        <div
+            v-if="mobileSidebarOpen"
+            class="position-fixed top-0 start-0 w-100 h-100 bg-dark bg-opacity-50 d-lg-none"
+            style="z-index: 1035;"
+            aria-hidden="true"
+            @click="mobileSidebarOpen = false"
+        ></div>
+
+        <aside
+            class="sidebar boxq-sidebar position-fixed top-0 bottom-0 d-flex flex-column"
+            :class="{ 'sidebar-open': mobileSidebarOpen }"
+            aria-label="Primary Navigation"
+        >
+            <div class="p-3 p-lg-4 d-flex align-items-center justify-content-between mt-1">
+                <div class="d-flex align-items-center">
+                    <i class="fa-solid fa-box-open text-primary fs-2 me-3" aria-hidden="true"></i>
+                    <h3 class="fw-bold mb-0 text-white tracking-wide">BoxQ</h3>
+                </div>
+                <button
+                    type="button"
+                    class="btn btn-sm btn-outline-secondary border-0 text-white d-lg-none"
+                    aria-label="Close navigation menu"
+                    @click="mobileSidebarOpen = false"
+                >
+                    <i class="fa-solid fa-xmark fs-5" aria-hidden="true"></i>
+                </button>
             </div>
 
             <div class="px-4 mb-4">
                 <hr class="border-secondary opacity-25 m-0">
             </div>
 
-            <div class="px-3 flex-grow-1" style="overflow-y: auto; overflow-x: hidden;">
+            <div class="px-3 flex-grow-1 boxq-dark-scroll" style="overflow-y: auto; overflow-x: hidden;">
                 <ul class="nav flex-column gap-2">
-                    <li class="nav-item">
-                        <router-link to="/" class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all" :class="isActive('/') ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'">
-                            <i class="fa-solid fa-chart-pie fs-5 me-3" style="width: 24px; text-align: center;"></i>
-                            <span class="fw-medium fs-6">Dashboard</span>
-                        </router-link>
-                    </li>
-                    
-                    <li v-if="['admin', 'finance', 'manager'].includes(currentUser.role)" class="nav-item">
-                        <router-link to="/analytics" class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all" :class="isActive('/analytics') ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'">
-                            <i class="fa-solid fa-chart-line fs-5 me-3" style="width: 24px; text-align: center;"></i>
-                            <span class="fw-medium fs-6">Analytics</span>
+                    <li v-for="item in mainNavItems" :key="item.to" class="nav-item">
+                        <router-link
+                            :to="item.to"
+                            class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all"
+                            :class="(item.prefixMatch ? isPrefixActive(item.to) : isActive(item.to)) ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'"
+                        >
+                            <i :class="item.icon" class="fs-5 me-3" style="width: 24px; text-align: center;"></i>
+                            <span class="fw-medium fs-6">{{ t('nav.' + item.label, item.label) }}</span>
                         </router-link>
                     </li>
 
-                    <li class="nav-item mt-2">
-                        <router-link to="/catalog" class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all" :class="isActive('/catalog') ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'">
-                            <i class="fa-solid fa-book-open fs-5 me-3" style="width: 24px; text-align: center;"></i>
-                            <span class="fw-medium fs-6">Catalog</span>
-                        </router-link>
+                    <li v-if="adminNavItems.length > 0" class="nav-item mt-4">
+                        <div class="px-3 mb-2 text-uppercase text-secondary small fw-bold" style="font-size: 0.7rem; letter-spacing: 1px;">{{ t('header.adminSection', 'Administration') }}</div>
                     </li>
-
-                    <li class="nav-item">
-                        <router-link to="/create" class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all" :class="isActive('/create') ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'">
-                            <i class="fa-solid fa-plus fs-5 me-3" style="width: 24px; text-align: center;"></i>
-                            <span class="fw-medium fs-6">New Request</span>
-                        </router-link>
-                    </li>
-
-                    <li class="nav-item">
-                        <router-link to="/vendors" class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all" :class="isActive('/vendors') ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'">
-                            <i class="fa-regular fa-calendar fs-5 me-3" style="width: 24px; text-align: center;"></i>
-                            <span class="fw-medium fs-6">Vendors</span>
-                        </router-link>
-                    </li>
-
-                    <li class="nav-item">
-                        <router-link to="/purchase-orders" class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all" :class="isActive('/purchase-orders') ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'">
-                            <i class="fa-solid fa-file-invoice fs-5 me-3" style="width: 24px; text-align: center;"></i>
-                            <span class="fw-medium fs-6">Purchase Orders</span>
-                        </router-link>
-                    </li>
-
-                    <li class="nav-item">
-                        <router-link to="/receipts" class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all" :class="isActive('/receipts') ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'">
-                            <i class="fa-solid fa-box fs-5 me-3" style="width: 24px; text-align: center;"></i>
-                            <span class="fw-medium fs-6">Receiving</span>
-                        </router-link>
-                    </li>
-
-                    <li v-if="['admin'].includes(currentUser.role)" class="nav-item mt-4">
-                        <div class="px-3 mb-2 text-uppercase text-secondary small fw-bold" style="font-size: 0.7rem; letter-spacing: 1px;">Admin</div>
-                        <router-link to="/admin/users" class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all" :class="isPrefixActive('/admin/users') ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'">
-                            <i class="fa-solid fa-users fs-5 me-3" style="width: 24px; text-align: center;"></i>
-                            <span class="fw-medium fs-6">Users</span>
-                        </router-link>
-                    </li>
-                    <li v-if="['admin'].includes(currentUser.role)" class="nav-item mt-4">
-                        <div class="px-3 mb-2 text-uppercase text-secondary small fw-bold" style="font-size: 0.7rem; letter-spacing: 1px;">Admin</div>
-                        <router-link to="/admin/budgets" class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all" :class="isPrefixActive('/admin/budgets') ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'">
-                            <i class="fa-solid fa-wallet fs-5 me-3" style="width: 24px; text-align: center;"></i>
-                            <span class="fw-medium fs-6">Budgets</span>
-                        </router-link>
-                    </li>
-                    <li v-if="['admin'].includes(currentUser.role)" class="nav-item">
-                        <router-link to="/admin/products" class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all" :class="isPrefixActive('/admin/products') ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'">
-                            <i class="fa-solid fa-tags fs-5 me-3" style="width: 24px; text-align: center;"></i>
-                            <span class="fw-medium fs-6">Products</span>
+                    <li v-for="item in adminNavItems" :key="item.to" class="nav-item">
+                        <router-link
+                            :to="item.to"
+                            class="nav-link rounded-3 px-3 py-2 d-flex align-items-center transition-all"
+                            :class="(item.prefixMatch ? isPrefixActive(item.to) : isActive(item.to)) ? 'bg-primary text-white shadow-sm' : 'text-secondary text-opacity-75 hover-text-white'"
+                        >
+                            <i :class="item.icon" class="fs-5 me-3" style="width: 24px; text-align: center;"></i>
+                            <span class="fw-medium fs-6">{{ t('nav.' + item.label, item.label) }}</span>
                         </router-link>
                     </li>
                 </ul>
@@ -240,23 +288,23 @@ export default { name: 'MainLayout' }
                                 <div class="text-secondary small text-truncate text-capitalize" style="font-size: 0.75rem;">{{ currentUser.role }}</div>
                             </div>
                         </div>
-                        <i class="fa-solid fa-chevron-up text-secondary ms-2 fs-7"></i>
+                        <i class="fa-solid fa-chevron-up text-secondary ms-2 small" aria-hidden="true"></i>
                     </button>
                     <ul v-show="showUserMenu" class="dropdown-menu dropdown-menu-dark shadow border-0 w-100 mb-2 show" style="position: absolute; bottom: 100%; left: 0;">
                         <li>
                             <button @click="router.push('/profile'); showUserMenu = false" class="dropdown-item py-2 d-flex align-items-center text-white w-100 text-start bg-transparent border-0 hover-bg-dark">
-                                <i class="fa-regular fa-user me-3 w-15px"></i> My Profile
+                                <i class="fa-regular fa-user me-3 w-15px"></i> {{ t('header.myProfile', 'My Profile') }}
                             </button>
                         </li>
                         <li>
                             <button @click="router.push('/settings'); showUserMenu = false" class="dropdown-item py-2 d-flex align-items-center text-white w-100 text-start bg-transparent border-0 hover-bg-dark">
-                                <i class="fa-solid fa-gear me-3 w-15px"></i> Settings
+                                <i class="fa-solid fa-gear me-3 w-15px"></i> {{ t('header.settings', 'Settings') }}
                             </button>
                         </li>
                         <li><hr class="dropdown-divider border-secondary opacity-25"></li>
                         <li>
                             <button @click="handleLogout" class="dropdown-item py-2 text-danger d-flex align-items-center fw-bold w-100 text-start border-0 bg-transparent hover-bg-dark">
-                                <i class="fa-solid fa-right-from-bracket me-3 w-15px"></i> Sign Out
+                                <i class="fa-solid fa-right-from-bracket me-3 w-15px"></i> {{ t('header.signOut', 'Sign Out') }}
                             </button>
                         </li>
                     </ul>
@@ -264,28 +312,57 @@ export default { name: 'MainLayout' }
             </div>
         </aside>
 
-        <main class="flex-grow-1 position-relative" style="margin-left: 260px;">
-            <header class="bg-white border-bottom px-4 py-3 d-flex justify-content-between align-items-center sticky-top z-3">
-                <div class="d-flex align-items-center">
-                    <button class="btn btn-light d-lg-none me-3"><i class="fa-solid fa-bars"></i></button>
-                    <h5 class="fw-bold text-dark mb-0 d-none d-md-block">{{ route.name?.toString().replace('-', ' ').replace(/\b\w/g, l => l.toUpperCase()) }}</h5>
+        <main class="flex-grow-1 position-relative boxq-main">
+            <header class="boxq-topbar bg-white border-bottom px-3 px-md-4 py-2 py-md-3 d-flex justify-content-between align-items-center sticky-top z-3 gap-2">
+                <div class="d-flex align-items-center gap-2 gap-md-3 min-w-0">
+                    <button
+                        @click="mobileSidebarOpen = !mobileSidebarOpen"
+                        class="btn btn-light d-lg-none flex-shrink-0"
+                        type="button"
+                        aria-label="Toggle Menu"
+                        :aria-expanded="mobileSidebarOpen"
+                    >
+                        <i class="fa-solid fa-bars" aria-hidden="true"></i>
+                    </button>
+                    <h5 class="fw-bold text-dark mb-0 d-none d-md-block text-truncate">{{ pageTitle }}</h5>
                 </div>
-                <div class="d-flex align-items-center gap-3">
+                <div class="d-flex align-items-center gap-2 gap-md-3 flex-shrink-0">
+                    <button
+                        type="button"
+                        @click="paletteRef?.open()"
+                        aria-label="Open global search"
+                        class="btn btn-light border rounded-pill px-2 px-sm-3 py-1 d-flex align-items-center gap-2 text-muted small"
+                    >
+                        <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+                        <span class="d-none d-sm-inline">{{ t('header.search', 'Search...') }}</span>
+                        <kbd class="bg-white text-secondary border small d-none d-md-inline">Ctrl+K</kbd>
+                    </button>
+                    <div class="btn-group btn-group-sm" role="group" aria-label="Language switcher">
+                        <button type="button" class="btn" :class="locale === 'en' ? 'btn-dark' : 'btn-outline-secondary'" @click="setLocale('en')">EN</button>
+                        <button type="button" class="btn" :class="locale === 'id' ? 'btn-dark' : 'btn-outline-secondary'" @click="setLocale('id')">ID</button>
+                    </div>
                     <div class="notif-menu-container position-relative">
-                        <button @click.stop="toggleNotifMenu" class="btn btn-light position-relative rounded-circle p-2" type="button" style="width: 40px; height: 40px;">
-                            <i class="fa-regular fa-bell"></i>
+                        <button
+                            @click.stop="toggleNotifMenu"
+                            class="btn btn-light position-relative rounded-circle p-2"
+                            type="button"
+                            aria-label="Notifications"
+                            :aria-expanded="showNotifMenu"
+                            style="width: 40px; height: 40px;"
+                        >
+                            <i class="fa-regular fa-bell" aria-hidden="true"></i>
                             <span v-if="unreadCount > 0" class="position-absolute top-0 start-100 translate-middle p-1 bg-danger border border-light rounded-circle">
                                 <span class="visually-hidden">New alerts</span>
                             </span>
                         </button>
-                        <ul v-show="showNotifMenu" class="dropdown-menu dropdown-menu-end shadow border-0 mt-2 p-0 overflow-hidden show" style="position: absolute; top: 100%; right: 0; width: 320px;">
+                        <ul v-show="showNotifMenu" class="dropdown-menu dropdown-menu-end shadow border-0 mt-2 p-0 overflow-hidden show boxq-notif-dropdown">
                             <li class="p-3 border-bottom bg-light d-flex justify-content-between align-items-center">
-                                <h6 class="mb-0 fw-bold text-dark">Notifications <span v-if="unreadCount > 0" class="badge bg-danger ms-1">{{ unreadCount }}</span></h6>
+                                <h6 class="mb-0 fw-bold text-dark">{{ t('header.notifications', 'Notifications') }} <span v-if="unreadCount > 0" class="badge bg-danger ms-1">{{ unreadCount }}</span></h6>
                             </li>
                             <li>
-                                <ul class="list-unstyled mb-0" style="max-height: 350px; overflow-y: auto;">
+                                <ul class="list-unstyled mb-0 boxq-scroll" style="max-height: 350px; overflow-y: auto;">
                                     <li v-if="notifications.length === 0" class="p-4 text-center text-muted small">
-                                        You have no notifications.
+                                        {{ t('header.noNotifications', 'You have no notifications.') }}
                                     </li>
                                     <li v-for="notif in notifications" :key="notif._id" class="border-bottom">
                                         <button @click="handleNotificationClick(notif)" class="dropdown-item py-3 px-3 text-wrap w-100 text-start border-0 hover-bg-light" :class="notif.is_read ? 'bg-white' : 'bg-light'">
@@ -304,14 +381,14 @@ export default { name: 'MainLayout' }
                                 </ul>
                             </li>
                             <li v-if="unreadCount > 0" class="p-2 border-top bg-light">
-                                <button @click="markAllAsRead" class="btn btn-link text-decoration-none w-100 text-center small fw-bold text-primary py-1 border-0 bg-transparent">Mark all as read</button>
+                                <button @click="markAllAsRead" class="btn btn-link text-decoration-none w-100 text-center small fw-bold text-primary py-1 border-0 bg-transparent">{{ t('header.markAllRead', 'Mark all as read') }}</button>
                             </li>
                         </ul>
                     </div>
                 </div>
             </header>
 
-            <div class="p-4 p-md-5">
+            <div class="boxq-page-content p-3 p-sm-4 p-xl-5">
                 <slot></slot>
             </div>
         </main>
@@ -319,6 +396,34 @@ export default { name: 'MainLayout' }
 </template>
 
 <style scoped>
+.boxq-app-shell {
+    min-height: 100dvh;
+    background-color: #f4f6f9;
+}
+.boxq-sidebar {
+    width: var(--boxq-sidebar-width, 260px);
+    background-color: #1e1e2d;
+    z-index: 1040;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+    contain: layout style;
+}
+.boxq-topbar {
+    padding-top: max(0.6rem, env(safe-area-inset-top, 0px)) !important;
+    min-height: 60px;
+}
+.boxq-notif-dropdown {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    width: min(340px, calc(100vw - 1.5rem));
+}
+.boxq-page-content {
+    max-width: 1600px;
+    margin-inline: auto;
+    padding-bottom: max(2rem, env(safe-area-inset-bottom, 0px)) !important;
+}
 .hover-text-white:hover {
     color: #ffffff !important;
     background-color: rgba(255, 255, 255, 0.05);
@@ -336,13 +441,32 @@ export default { name: 'MainLayout' }
 .transition-all {
     transition: all 0.2s ease-in-out;
 }
-</style>
-
-<style>
-.form-control:focus,
-.form-select:focus,
-.btn:focus {
-    box-shadow: none !important;
-    border-color: #dee2e6 !important;
+.boxq-main {
+    margin-left: var(--boxq-sidebar-width, 260px);
+    min-width: 0;
+    width: 100%;
+}
+@media (max-width: 1199.98px) and (min-width: 992px) {
+    .boxq-app-shell {
+        --boxq-sidebar-width: 228px;
+    }
+}
+@media (max-width: 991.98px) {
+    .boxq-sidebar {
+        width: min(280px, 84vw);
+        transform: translateX(-100%);
+        transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .boxq-sidebar.sidebar-open {
+        transform: translateX(0);
+    }
+    .boxq-main {
+        margin-left: 0;
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .boxq-sidebar {
+        transition: none;
+    }
 }
 </style>

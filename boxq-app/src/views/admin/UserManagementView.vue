@@ -4,6 +4,7 @@ import { useToast } from 'vue-toastification';
 import axios from 'axios';
 import api from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import PaginationBar from '../../components/PaginationBar.vue';
 
 interface User {
     _id: string;
@@ -123,7 +124,7 @@ const saveUser = async () => {
 
 const getRoleBadge = (role: string) => {
     const map: Record<string, string> = {
-        'admin': 'bg-danger', 'finance': 'bg-success', 'manager': 'bg-primary', 'vendor': 'bg-dark', 'employee': 'bg-secondary'
+        'admin': 'bg-danger', 'finance': 'bg-success', 'vp': 'bg-warning text-dark', 'manager': 'bg-primary', 'vendor': 'bg-dark', 'employee': 'bg-secondary'
     };
     return map[role] || 'bg-secondary';
 };
@@ -173,11 +174,13 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                     </tbody>
                     <tbody v-else>
                         <tr v-for="u in users" :key="u._id" class="border-bottom hover-row">
-                            <td class="px-4 py-3 fw-bold text-dark d-flex align-items-center gap-3">
-                                <div class="bg-light text-secondary rounded-circle d-flex align-items-center justify-content-center fw-bold" style="width: 36px; height: 36px;">
-                                    {{ u.name.charAt(0).toUpperCase() }}
+                            <td class="px-4 py-3 fw-bold text-dark">
+                                <div class="d-flex align-items-center gap-3">
+                                    <div class="bg-light text-secondary rounded-circle d-flex align-items-center justify-content-center fw-bold flex-shrink-0" style="width: 36px; height: 36px;">
+                                        {{ u.name.charAt(0).toUpperCase() }}
+                                    </div>
+                                    <span>{{ u.name }}</span>
                                 </div>
-                                {{ u.name }}
                             </td>
                             <td class="py-3 text-muted">{{ u.email }}</td>
                             <td class="py-3"><span class="badge rounded-pill px-3 py-2 text-uppercase" style="font-size: 0.7rem; letter-spacing: 0.5px;" :class="getRoleBadge(u.role)">{{ u.role }}</span></td>
@@ -193,13 +196,13 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                 </table>
             </div>
             
-            <div v-if="!loading && pagination.last_page > 1" class="card-footer bg-white border-top p-3 d-flex justify-content-between align-items-center">
-                <span class="text-muted small">Page <strong>{{ pagination.current_page }}</strong> of {{ pagination.last_page }}</span>
-                <div class="btn-group shadow-sm">
-                    <button @click="fetchUsers(pagination.current_page - 1)" class="btn btn-light border btn-sm" :disabled="pagination.current_page === 1"><i class="fa-solid fa-chevron-left"></i></button>
-                    <button @click="fetchUsers(pagination.current_page + 1)" class="btn btn-light border btn-sm" :disabled="pagination.current_page === pagination.last_page"><i class="fa-solid fa-chevron-right"></i></button>
-                </div>
-            </div>
+            <PaginationBar
+                v-if="!loading"
+                :current-page="pagination.current_page"
+                :last-page="pagination.last_page"
+                :total="pagination.total"
+                @change="fetchUsers"
+            />
         </div>
 
         <div v-if="showModal" class="modal-backdrop fade show" style="opacity: 0.5;"></div>
@@ -227,13 +230,14 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                                 <label class="form-label small fw-bold text-secondary">
                                     {{ isEditMode ? 'Change Password (Leave blank to keep current)' : 'Temporary Password' }}
                                 </label>
-                                <input type="text" v-model="form.password" class="form-control shadow-sm border-0" :placeholder="isEditMode ? 'Leave blank to skip' : 'Min 8 characters'">
+                                <input type="password" autocomplete="new-password" v-model="form.password" class="form-control shadow-sm border-0" :placeholder="isEditMode ? 'Leave blank to skip' : 'Min 8 characters'">
                             </div>
                             <div class="col-md-6">
                                 <label class="form-label small fw-bold text-secondary">System Role</label>
                                 <select v-model="form.role" class="form-select shadow-sm border-0">
                                     <option value="employee">Employee (Requester)</option>
                                     <option value="manager">Manager (Approver)</option>
+                                    <option value="vp">VP (Executive Approver)</option>
                                     <option value="finance">Finance (Payer)</option>
                                     <option value="admin">System Admin</option>
                                     <option value="vendor">External Vendor</option>
@@ -267,7 +271,6 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
 .hover-row:hover { background-color: #f8f9fa !important; }
 .modal-zoom { animation: zoomIn 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275); }
 @keyframes zoomIn { from { opacity: 0; transform: scale(0.95); } to { opacity: 1; transform: scale(1); } }
-.form-control:focus, .form-select:focus { box-shadow: 0 0 0 0.25rem rgba(33, 37, 41, 0.15) !important; }
 .hover-primary:hover { background-color: #0d6efd !important; color: white !important; border-color: #0d6efd !important; }
 .transition-all { transition: all 0.2s ease-in-out; }
 </style>

@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router';
+import { canAccessRoles } from '../config/navigation';
 
 const Login = () => import('../views/auth/Login.vue');
 const Register = () => import('../views/auth/Register.vue');
@@ -60,6 +61,18 @@ const router = createRouter({
       path: '/admin/products',
       name: 'admin-products',
       component: ProductManagement,
+      meta: { requiresAuth: true, roles: ['admin'] }
+    },
+    {
+      path: '/admin/approval-rules',
+      name: 'approval-matrix',
+      component: () => import('../views/admin/ApprovalMatrixBuilder.vue'),
+      meta: { requiresAuth: true, roles: ['admin'] }
+    },
+    {
+      path: '/admin/platform',
+      name: 'platform-security',
+      component: () => import('../views/admin/PlatformAdminView.vue'),
       meta: { requiresAuth: true }
     },
     {
@@ -72,13 +85,37 @@ const router = createRouter({
       path: '/vendors',
       name: 'vendors',
       component: () => import('../views/procurement/VendorDirectory.vue'),
-      meta: { requiresAuth: true }
+      meta: { requiresAuth: true, roles: ['manager', 'vp', 'finance', 'admin'] }
+    },
+    {
+      path: '/vendors/:id',
+      name: 'vendor-detail',
+      component: () => import('../views/procurement/VendorDetailView.vue'),
+      meta: { requiresAuth: true, roles: ['manager', 'vp', 'finance', 'admin'] }
+    },
+    {
+      path: '/rfqs',
+      name: 'rfqs',
+      component: () => import('../views/procurement/RfqHubView.vue'),
+      meta: { requiresAuth: true, roles: ['manager', 'vp', 'finance', 'admin'] }
+    },
+    {
+      path: '/contracts',
+      name: 'contracts',
+      component: () => import('../views/procurement/ContractsSavingsView.vue'),
+      meta: { requiresAuth: true, roles: ['manager', 'vp', 'finance', 'admin'] }
     },
     {
       path: '/purchase-orders',
       name: 'purchase-orders',
       component: () => import('../views/procurement/PurchaseOrders.vue'),
-      meta: { requiresAuth: true }
+      meta: { requiresAuth: true, roles: ['manager', 'vp', 'finance', 'admin'] }
+    },
+    {
+      path: '/purchase-orders/:id',
+      name: 'purchase-order-detail',
+      component: () => import('../views/procurement/PurchaseOrderDetail.vue'),
+      meta: { requiresAuth: true, roles: ['manager', 'vp', 'finance', 'admin'] }
     },
     {
       path: '/receipts',
@@ -87,10 +124,22 @@ const router = createRouter({
       meta: { requiresAuth: true }
     },
     {
+      path: '/invoices',
+      name: 'invoice-matching',
+      component: () => import('../views/procurement/InvoiceMatchingView.vue'),
+      meta: { requiresAuth: true, roles: ['manager', 'vp', 'finance', 'admin'] }
+    },
+    {
+      path: '/payments',
+      name: 'payments-hub',
+      component: () => import('../views/procurement/PaymentsHubView.vue'),
+      meta: { requiresAuth: true, roles: ['vp', 'finance', 'admin'] }
+    },
+    {
       path: '/admin/budgets',
       name: 'admin-budgets',
       component: () => import('../views/admin/BudgetsAdmin.vue'),
-      meta: { requiresAuth: true }
+      meta: { requiresAuth: true, roles: ['admin', 'finance'] }
     },
     {
       path: '/admin/users',
@@ -102,13 +151,18 @@ const router = createRouter({
       path: '/analytics',
       name: 'analytics',
       component: () => import('../views/analytics/AnalyticsDashboardView.vue'),
-      meta: { requiresAuth: true }
+      meta: { requiresAuth: true, roles: ['manager', 'vp', 'finance', 'admin'] }
     },
     {
       path: '/vendor/dashboard',
       name: 'vendor-dashboard',
       component: VendorDashboard,
       meta: { requiresAuth: true, roles: ['vendor'] }
+    },
+    {
+      path: '/:pathMatch(.*)*',
+      name: 'not-found',
+      component: () => import('../views/NotFoundView.vue')
     }
   ]
 });
@@ -134,10 +188,14 @@ router.beforeEach((to, from, next) => {
         next('/');
     }
   } else if (token) {
+    const requiredRoles = Array.isArray(to.meta.roles) ? (to.meta.roles as string[]) : undefined;
+
     if (userRole === 'vendor' && !to.path.startsWith('/vendor/')) {
         next('/vendor/dashboard');
     } else if (userRole !== 'vendor' && to.path.startsWith('/vendor/')) {
         next('/');
+    } else if (!canAccessRoles(userRole, requiredRoles)) {
+        next(userRole === 'vendor' ? '/vendor/dashboard' : '/');
     } else {
         next();
     }

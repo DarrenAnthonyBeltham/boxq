@@ -3,6 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\Ocr\ScanInvoiceRequest;
+use App\Models\PurchaseOrder;
+use App\Models\Requisition;
+use App\Services\Ai\OcrLineMatcher;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
@@ -11,6 +14,8 @@ use Throwable;
 
 class OcrController extends Controller
 {
+    public function __construct(private readonly OcrLineMatcher $lineMatcher) {}
+
     public function scanInvoice(ScanInvoiceRequest $request): JsonResponse
     {
         $apiKey = (string) config('services.mindee.api_key');
@@ -65,6 +70,7 @@ class OcrController extends Controller
 
         $validated = $request->validate([
             'job_id' => ['required', 'string', 'max:255'],
+            'requisition_id' => ['nullable', 'string'],
         ]);
 
         try {
@@ -101,12 +107,21 @@ class OcrController extends Controller
             }
 
             $fields = $result->json('inference.result.fields') ?? [];
+            $poLines = [];
+            if (! empty($validated['requisition_id'])) {
+                $po = PurchaseOrder::query()->where('requisition_id', (string) $validated['requisition_id'])->first();
+                if ($po && is_array($po->items)) {
+                    $poLines = $po->items;
+                } elseif ($req = Requisition::query()->find($validated['requisition_id'])) {
+                    $poLines = is_array($req->items) ? $req->items : [];
+                }
+            }
+
+            $extracted = $this->lineMatcher->extractAndMatch($fields, $poLines);
 
             return response()->json([
                 'status' => 'done',
-                'amount' => $fields['total_amount']['value'] ?? $fields['total_net']['value'] ?? null,
-                'vendor_name' => $fields['supplier_name']['value'] ?? $fields['vendor_name']['value'] ?? null,
-                'tax_amount' => $fields['total_tax']['value'] ?? $fields['tax_amount']['value'] ?? null,
+                ...$extracted,
             ]);
         } catch (Throwable $exception) {
             Log::error('OCR poll crashed.', ['error' => $exception->getMessage()]);

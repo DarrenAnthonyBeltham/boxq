@@ -3,21 +3,25 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\PurchaseOrder\StorePurchaseOrderRequest;
+use App\Http\Resources\GoodsReceiptResource;
+use App\Http\Resources\InvoiceResource;
 use App\Http\Resources\PurchaseOrderResource;
+use App\Models\GoodsReceipt;
+use App\Models\Invoice;
 use App\Models\PurchaseOrder;
 use App\Models\Requisition;
 use App\Models\Vendor;
 use App\Services\PurchaseOrderService;
 use Barryvdh\DomPDF\Facade\Pdf;
+use DomainException;
 use Illuminate\Filesystem\FilesystemAdapter;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 
 class PurchaseOrderController extends Controller
 {
-    public function __construct(private readonly PurchaseOrderService $purchaseOrders)
-    {
-    }
+    public function __construct(private readonly PurchaseOrderService $purchaseOrders) {}
 
     public function index(Request $request)
     {
@@ -26,12 +30,20 @@ class PurchaseOrderController extends Controller
         $user = $request->user();
         $query = PurchaseOrder::query()->orderBy('created_at', 'desc');
 
-        if (! $user->isAdmin() && ! $user->isFinance()) {
+        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isVp()) {
             if ($user->isManager()) {
-                $query->where('department', $user->department);
+                $departments = array_values(array_unique(array_merge(
+                    [$user->department],
+                    $user->delegatedDepartments()
+                )));
+                $query->whereIn('department', $departments);
             } else {
-                return [];
+                return PurchaseOrderResource::collection(collect());
             }
+        }
+
+        if ($request->filled('status')) {
+            $query->where('status', (string) $request->input('status'));
         }
 
         if ($request->filled('search')) {
@@ -43,7 +55,37 @@ class PurchaseOrderController extends Controller
             });
         }
 
-        return PurchaseOrderResource::collection($query->get())->resolve();
+        if ($request->boolean('all')) {
+            return PurchaseOrderResource::collection($query->get())->resolve();
+        }
+
+        $perPage = min(
+            max((int) ($request->input('per_page') ?: config('boxq.pagination.per_page')), 1),
+            (int) config('boxq.pagination.max_per_page')
+        );
+
+        return PurchaseOrderResource::collection($query->paginate($perPage));
+    }
+
+    public function show(PurchaseOrder $purchaseOrder): JsonResponse
+    {
+        $this->authorize('view', $purchaseOrder);
+
+        $receipts = GoodsReceipt::query()
+            ->where('requisition_id', (string) $purchaseOrder->requisition_id)
+            ->orderBy('created_at', 'desc')
+            ->get();
+
+        $invoices = Invoice::query()
+            ->where('requisition_id', (string) $purchaseOrder->requisition_id)
+            ->orderBy('created_at', 'desc')
+            ->get();
+
+        return response()->json([
+            ...(new PurchaseOrderResource($purchaseOrder))->resolve(),
+            'goods_receipts' => GoodsReceiptResource::collection($receipts)->resolve(),
+            'invoices' => InvoiceResource::collection($invoices)->resolve(),
+        ]);
     }
 
     public function store(StorePurchaseOrderRequest $request)
@@ -60,6 +102,86 @@ class PurchaseOrderController extends Controller
         $purchaseOrder = $this->purchaseOrders->create($requisition, $vendor, $request->user());
 
         return response()->json(new PurchaseOrderResource($purchaseOrder), 201);
+    }
+
+    public function send(Request $request, PurchaseOrder $purchaseOrder): JsonResponse
+    {
+        $this->authorize('create', PurchaseOrder::class);
+
+        try {
+            $updated = $this->purchaseOrders->send($purchaseOrder, $request->user(), $request->ip());
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        return response()->json(new PurchaseOrderResource($updated));
+    }
+
+    public function amend(Request $request, PurchaseOrder $purchaseOrder): JsonResponse
+    {
+        $this->authorize('create', PurchaseOrder::class);
+
+        $validated = $request->validate([
+            'reason' => ['required', 'string', 'min:5', 'max:1000'],
+            'delivery_date' => ['nullable', 'date'],
+            'payment_terms' => ['nullable', 'string', 'max:100'],
+            'shipping_address' => ['nullable', 'string', 'max:500'],
+            'terms_and_conditions' => ['nullable', 'string', 'max:2000'],
+            'items' => ['nullable', 'array', 'min:1'],
+            'items.*.line_id' => ['nullable', 'string', 'max:100'],
+            'items.*.name' => ['required_with:items', 'string', 'max:255'],
+            'items.*.qty' => ['required_with:items', 'numeric', 'gt:0'],
+            'items.*.unit_price' => ['required_with:items', 'numeric', 'min:0'],
+        ]);
+
+        try {
+            $updated = $this->purchaseOrders->amend(
+                $purchaseOrder,
+                $validated,
+                $request->user(),
+                (string) $validated['reason'],
+                $request->ip()
+            );
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        return response()->json(new PurchaseOrderResource($updated));
+    }
+
+    public function close(Request $request, PurchaseOrder $purchaseOrder): JsonResponse
+    {
+        $this->authorize('create', PurchaseOrder::class);
+
+        try {
+            $updated = $this->purchaseOrders->close($purchaseOrder, $request->user(), $request->ip());
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        return response()->json(new PurchaseOrderResource($updated));
+    }
+
+    public function cancel(Request $request, PurchaseOrder $purchaseOrder): JsonResponse
+    {
+        $this->authorize('create', PurchaseOrder::class);
+
+        $validated = $request->validate([
+            'reason' => ['required', 'string', 'min:5', 'max:1000'],
+        ]);
+
+        try {
+            $updated = $this->purchaseOrders->cancel(
+                $purchaseOrder,
+                $request->user(),
+                (string) $validated['reason'],
+                $request->ip()
+            );
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        return response()->json(new PurchaseOrderResource($updated));
     }
 
     public function downloadPdf(PurchaseOrder $purchaseOrder)
@@ -87,7 +209,7 @@ class PurchaseOrderController extends Controller
                 'address' => $vendor?->address ?? 'N/A',
                 'email' => $vendor?->email ?? 'N/A',
                 'tax_id' => $vendor?->tax_id ?? 'N/A',
-                'payment_terms' => $vendor?->payment_terms ?? 'N/A',
+                'payment_terms' => $purchaseOrder->payment_terms ?? $vendor?->payment_terms ?? 'N/A',
             ],
         ]);
 

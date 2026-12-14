@@ -28,6 +28,7 @@ use DomainException;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 
@@ -40,8 +41,7 @@ class RequisitionController extends Controller
         private readonly RequisitionNotifier $notifier,
         private readonly PurchaseOrderService $purchaseOrders,
         private readonly PaymentService $payments
-    ) {
-    }
+    ) {}
 
     public function index(IndexRequisitionRequest $request)
     {
@@ -50,7 +50,7 @@ class RequisitionController extends Controller
         $user = $request->user();
         $query = Requisition::query();
 
-        if ($user->isAdmin() || $user->isFinance()) {
+        if ($user->isAdmin() || $user->isFinance() || $user->isVp()) {
             // Full visibility.
         } elseif ($user->isManager()) {
             $departments = array_values(array_unique(array_merge(
@@ -104,17 +104,21 @@ class RequisitionController extends Controller
         $calculation = $this->calculator->calculate($validated['items'], $hasTax, $validated['currency']);
 
         $isOverBudget = false;
+        $budgetStatus = 'ok';
+        $category = isset($validated['category']) && $validated['category'] !== '' ? (string) $validated['category'] : null;
 
         if ($status === Requisition::STATUS_PENDING) {
-            $budget = $this->budgets->check($user->department, $calculation['total_price_usd']);
+            $budget = $this->budgets->check($user->department, $calculation['total_price_usd'], $category);
 
             if ($budget['hard_block']) {
                 return response()->json([
-                    'message' => 'This request exceeds your entire monthly department budget.',
+                    'message' => 'This request exceeds your remaining department budget.',
+                    'budget' => $budget,
                 ], 422);
             }
 
-            $isOverBudget = $budget['over_budget'];
+            $isOverBudget = (bool) $budget['over_budget'];
+            $budgetStatus = (string) ($budget['status'] ?? 'ok');
         }
 
         $attachmentPath = $request->hasFile('attachment')
@@ -125,6 +129,7 @@ class RequisitionController extends Controller
             'user_id' => (string) $user->getKey(),
             'requester' => $user->name,
             'department' => $user->department,
+            'category' => $category,
             'justification' => strip_tags((string) ($validated['justification'] ?? '')),
             'items' => $validated['items'],
             'subtotal' => $calculation['subtotal'],
@@ -139,12 +144,14 @@ class RequisitionController extends Controller
             'approval_stage' => null,
             'attachment' => $attachmentPath,
             'is_over_budget' => $isOverBudget,
+            'budget_status' => $budgetStatus,
             'amount_paid' => 0,
         ]);
 
         $this->logActivity($requisition, $user, 'Created Requisition', $request->ip());
 
         if ($status === Requisition::STATUS_PENDING) {
+            $this->budgets->reserve($requisition);
             $this->workflow->initialize($requisition, $user);
         }
 
@@ -161,17 +168,21 @@ class RequisitionController extends Controller
         $calculation = $this->calculator->calculate($validated['items'], $hasTax, $validated['currency']);
 
         $isOverBudget = false;
+        $budgetStatus = 'ok';
+        $category = isset($validated['category']) && $validated['category'] !== '' ? (string) $validated['category'] : null;
 
         if ($status === Requisition::STATUS_PENDING) {
-            $budget = $this->budgets->check($user->department, $calculation['total_price_usd']);
+            $budget = $this->budgets->check($user->department, $calculation['total_price_usd'], $category);
 
             if ($budget['hard_block']) {
                 return response()->json([
-                    'message' => 'This request exceeds your entire monthly department budget.',
+                    'message' => 'This request exceeds your remaining department budget.',
+                    'budget' => $budget,
                 ], 422);
             }
 
-            $isOverBudget = $budget['over_budget'];
+            $isOverBudget = (bool) $budget['over_budget'];
+            $budgetStatus = (string) ($budget['status'] ?? 'ok');
         }
 
         if ($request->hasFile('attachment')) {
@@ -185,6 +196,7 @@ class RequisitionController extends Controller
             );
         }
 
+        $requisition->category = $category;
         $requisition->justification = strip_tags((string) ($validated['justification'] ?? ''));
         $requisition->items = $validated['items'];
         $requisition->subtotal = $calculation['subtotal'];
@@ -197,10 +209,12 @@ class RequisitionController extends Controller
         $requisition->cost_centers = $validated['cost_centers'] ?? [];
         $requisition->status = $status;
         $requisition->is_over_budget = $isOverBudget;
+        $requisition->budget_status = $budgetStatus;
 
         if ($status === Requisition::STATUS_DRAFT) {
             $requisition->approval_stage = null;
             $this->workflow->clearToken($requisition);
+            $this->budgets->release($requisition);
         }
 
         $requisition->save();
@@ -208,6 +222,7 @@ class RequisitionController extends Controller
         $this->logActivity($requisition, $user, 'Updated Requisition', $request->ip());
 
         if ($status === Requisition::STATUS_PENDING && $oldStatus === Requisition::STATUS_DRAFT) {
+            $this->budgets->reserve($requisition);
             $this->workflow->initialize($requisition, $user);
         }
 
@@ -268,6 +283,7 @@ class RequisitionController extends Controller
                 $requisition->cancelled_at = now();
                 $this->workflow->clearToken($requisition);
                 $requisition->save();
+                $this->budgets->release($requisition);
 
                 Notification::create([
                     'user_id' => (string) $requisition->user_id,
@@ -416,6 +432,38 @@ class RequisitionController extends Controller
         return $disk->download($path);
     }
 
+    public function previewFile(Request $request, Requisition $requisition, string $type)
+    {
+        $this->authorize('downloadFile', $requisition);
+
+        if (! in_array($type, ['request', 'invoice'], true)) {
+            return response()->json(['message' => 'Unknown file type.'], 404);
+        }
+
+        if ($type === 'request' && $request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
+        $path = $type === 'invoice' ? $requisition->invoice_attachment : $requisition->attachment;
+        /** @var FilesystemAdapter $disk */
+        $disk = Storage::disk(config('boxq.attachments.disk'));
+
+        if (! $path || ! $disk->exists($path)) {
+            return response()->json(['message' => 'File not found.'], 404);
+        }
+
+        $mime = $disk->mimeType($path) ?: 'application/octet-stream';
+        if (! in_array($mime, ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'], true)) {
+            return $disk->download($path);
+        }
+
+        return response($disk->get($path), 200, [
+            'Content-Type' => $mime,
+            'Content-Disposition' => 'inline; filename="'.basename($path).'"',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
     public function sendPoToVendor(Request $request, Requisition $requisition): JsonResponse
     {
         $this->authorize('sendPurchaseOrder', $requisition);
@@ -437,7 +485,15 @@ class RequisitionController extends Controller
             return response()->json(['message' => 'Vendor record not found.'], 422);
         }
 
-        Mail::to($vendor->email)->queue(new PurchaseOrderMail($purchaseOrder, $requisition, $vendor));
+        try {
+            Mail::to($vendor->email)->queue(new PurchaseOrderMail($purchaseOrder, $requisition, $vendor));
+        } catch (\Throwable $e) {
+            Log::error('Failed to queue PO email to vendor.', [
+                'requisition_id' => (string) $requisition->getKey(),
+                'vendor_email' => $vendor->email,
+                'error' => $e->getMessage(),
+            ]);
+        }
 
         Notification::create([
             'user_id' => (string) $request->user()->getKey(),
@@ -529,6 +585,7 @@ class RequisitionController extends Controller
         $requisition->approval_stage = null;
         $this->workflow->clearToken($requisition);
         $requisition->save();
+        $this->budgets->release($requisition);
 
         $this->logActivity($requisition, $request->user(), 'Recalled to Draft', $request->ip());
 
@@ -544,6 +601,7 @@ class RequisitionController extends Controller
         $requisition->cancelled_at = now();
         $this->workflow->clearToken($requisition);
         $requisition->save();
+        $this->budgets->release($requisition);
 
         Notification::create([
             'user_id' => (string) $requisition->user_id,

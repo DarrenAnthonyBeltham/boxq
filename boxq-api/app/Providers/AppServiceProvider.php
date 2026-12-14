@@ -2,16 +2,23 @@
 
 namespace App\Providers;
 
+use App\Models\ApprovalRule;
 use App\Models\Budget;
 use App\Models\GoodsReceipt;
+use App\Models\Invoice;
+use App\Models\Payment;
+use App\Models\PersonalAccessToken;
 use App\Models\Product;
 use App\Models\PurchaseOrder;
 use App\Models\Requisition;
 use App\Models\User;
 use App\Models\Vendor;
 use App\Observers\RequisitionObserver;
+use App\Policies\ApprovalRulePolicy;
 use App\Policies\BudgetPolicy;
 use App\Policies\GoodsReceiptPolicy;
+use App\Policies\InvoicePolicy;
+use App\Policies\PaymentPolicy;
 use App\Policies\ProductPolicy;
 use App\Policies\PurchaseOrderPolicy;
 use App\Policies\RequisitionPolicy;
@@ -37,7 +44,7 @@ class AppServiceProvider extends ServiceProvider
     {
         JsonResource::withoutWrapping();
 
-        Sanctum::usePersonalAccessTokenModel(\App\Models\PersonalAccessToken::class);
+        Sanctum::usePersonalAccessTokenModel(PersonalAccessToken::class);
 
         Requisition::observe(RequisitionObserver::class);
 
@@ -46,8 +53,11 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(Vendor::class, VendorPolicy::class);
         Gate::policy(PurchaseOrder::class, PurchaseOrderPolicy::class);
         Gate::policy(Budget::class, BudgetPolicy::class);
+        Gate::policy(ApprovalRule::class, ApprovalRulePolicy::class);
         Gate::policy(User::class, UserPolicy::class);
         Gate::policy(GoodsReceipt::class, GoodsReceiptPolicy::class);
+        Gate::policy(Invoice::class, InvoicePolicy::class);
+        Gate::policy(Payment::class, PaymentPolicy::class);
 
         RateLimiter::for('login', function (Request $request) {
             $email = Str::lower((string) $request->input('email'));

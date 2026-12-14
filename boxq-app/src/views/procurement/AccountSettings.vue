@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, computed } from 'vue';
+import { useToast } from 'vue-toastification';
 import api from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import { useAuthStore } from '../../stores/auth';
+import { useI18n } from '../../i18n';
 
 interface Colleague {
     _id?: string | { $oid: string };
@@ -35,6 +38,9 @@ const delegationForm = reactive({
     delegation_end: ''
 });
 
+const toast = useToast();
+const authStore = useAuthStore();
+const { t } = useI18n();
 const colleagues = ref<Colleague[]>([]);
 const isSavingPrefs = ref(false);
 const isSavingDelegation = ref(false);
@@ -81,9 +87,11 @@ onMounted(() => {
 
 const fetchColleagues = async () => {
     try {
-        const response = await api.get('/users');
-        colleagues.value = response.data;
-    } catch (error) {
+        const response = await api.get('/users', { params: { per_page: 100 } });
+        const list = Array.isArray(response.data) ? response.data : (response.data?.data || []);
+        colleagues.value = Array.isArray(list) ? list : [];
+    } catch {
+        toast.error('Failed to load colleagues list for delegation.');
     }
 };
 
@@ -94,32 +102,50 @@ const savePreferences = async () => {
     try {
         const response = await api.put('/user/preferences', { preferences: prefForm });
         prefSuccess.value = 'Preferences saved successfully.';
-        
+        toast.success('Notification preferences saved.');
+
         currentUser.value = response.data.user;
-        localStorage.setItem('user', JSON.stringify(response.data.user));
-        
-        setTimeout(() => prefSuccess.value = '', 3000);
-    } catch (error) {
-        alert("Failed to save preferences.");
+        if (authStore.token) {
+            authStore.setAuth(response.data.user, authStore.token);
+        } else {
+            localStorage.setItem('user', JSON.stringify(response.data.user));
+        }
+
+        setTimeout(() => (prefSuccess.value = ''), 3000);
+    } catch {
+        toast.error('Failed to save preferences.');
     } finally {
         isSavingPrefs.value = false;
     }
 };
 
 const saveDelegation = async () => {
+    if (delegationForm.delegated_to_id && delegationForm.delegation_start && delegationForm.delegation_end) {
+        if (delegationForm.delegation_end < delegationForm.delegation_start) {
+            toast.warning('End date must be on or after the start date.');
+            return;
+        }
+    }
+
     isSavingDelegation.value = true;
     delegationSuccess.value = '';
 
     try {
         const response = await api.post('/user/delegate', delegationForm);
         delegationSuccess.value = 'Delegation settings updated successfully.';
-        
-        currentUser.value = response.data;
-        localStorage.setItem('user', JSON.stringify(response.data));
-        
-        setTimeout(() => delegationSuccess.value = '', 3000);
-    } catch (error) {
-        alert("Failed to save delegation settings.");
+        toast.success('Delegation settings updated.');
+
+        const updatedUser = response.data.data || response.data;
+        currentUser.value = updatedUser;
+        if (authStore.token) {
+            authStore.setAuth(updatedUser, authStore.token);
+        } else {
+            localStorage.setItem('user', JSON.stringify(updatedUser));
+        }
+
+        setTimeout(() => (delegationSuccess.value = ''), 3000);
+    } catch {
+        toast.error('Failed to save delegation settings.');
     } finally {
         isSavingDelegation.value = false;
     }
@@ -134,7 +160,7 @@ export default { name: 'AccountSettings' }
     <MainLayout>
         <div class="mb-4 d-flex justify-content-between align-items-end">
             <div>
-                <h3 class="fw-bold text-dark mb-1">Application Settings</h3>
+                <h3 class="fw-bold text-dark mb-1">{{ t('header.settings', 'Application Settings') }}</h3>
                 <p class="text-muted mb-0">Configure your notifications and workflow automation.</p>
             </div>
         </div>
@@ -156,7 +182,7 @@ export default { name: 'AccountSettings' }
                                 <p class="mb-0 small text-muted">Email me when my requests are approved, rejected, or paid.</p>
                             </div>
                             <div class="form-check form-switch fs-4">
-                                <input v-model="prefForm.email_on_status" class="form-check-input" type="checkbox" role="switch">
+                                <input id="prefStatusUpdates" v-model="prefForm.email_on_status" class="form-check-input" type="checkbox" role="switch" aria-label="Email me on status updates">
                             </div>
                         </div>
                         <div class="list-group-item d-flex justify-content-between align-items-center py-3 px-0 border-bottom-0">
@@ -165,7 +191,7 @@ export default { name: 'AccountSettings' }
                                 <p class="mb-0 small text-muted">Email me when a new request requires my attention.</p>
                             </div>
                             <div class="form-check form-switch fs-4">
-                                <input v-model="prefForm.email_on_new" class="form-check-input" type="checkbox" role="switch">
+                                <input id="prefNewReqs" v-model="prefForm.email_on_new" class="form-check-input" type="checkbox" role="switch" aria-label="Email me on new requisitions">
                             </div>
                         </div>
                     </div>
@@ -206,7 +232,7 @@ export default { name: 'AccountSettings' }
                             </div>
                             <div class="col-12 col-md-6">
                                 <label class="form-label small fw-bold text-secondary">End Date</label>
-                                <input type="date" v-model="delegationForm.delegation_end" class="form-control border-0 shadow-sm" :required="delegationForm.delegated_to_id !== ''">
+                                <input type="date" v-model="delegationForm.delegation_end" :min="delegationForm.delegation_start || undefined" class="form-control border-0 shadow-sm" :required="delegationForm.delegated_to_id !== ''">
                             </div>
                         </div>
 
@@ -220,7 +246,7 @@ export default { name: 'AccountSettings' }
                 </div>
             </div>
             
-            <div class="col-lg-4">
+            <div class="col-lg-4 mt-4 mt-lg-0">
                 <div class="card border-0 shadow-sm bg-primary text-white p-4">
                     <h6 class="fw-bold mb-3"><i class="fa-solid fa-circle-info me-2"></i>How Delegation Works</h6>
                     <p class="small text-white text-opacity-75 mb-3">When you set an active delegation period, any new purchase requests created by your department will automatically be routed to the manager you select here.</p>

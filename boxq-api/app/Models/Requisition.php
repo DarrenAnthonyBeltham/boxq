@@ -10,16 +10,27 @@ class Requisition extends Model
     use SoftDeletes;
 
     public const STATUS_DRAFT = 'Draft';
+
     public const STATUS_PENDING = 'Pending';
+
     public const STATUS_APPROVED = 'Approved';
+
     public const STATUS_REJECTED = 'Rejected';
+
     public const STATUS_CANCELLED = 'Cancelled';
+
     public const STATUS_PO_CREATED = 'PO Created';
+
     public const STATUS_RECEIVED = 'Received';
+
     public const STATUS_PROCESSING_PAYMENT = 'Processing Payment';
+
     public const STATUS_PARTIALLY_PAID = 'Partially Paid';
+
     public const STATUS_PAID = 'Paid';
+
     public const STATUS_PAYMENT_FAILED = 'Payment Failed';
+
     public const STATUS_RECONCILED = 'Reconciled';
 
     public const STATUSES = [
@@ -37,6 +48,20 @@ class Requisition extends Model
         self::STATUS_RECONCILED,
     ];
 
+    public const COMMITTED_STATUSES = [
+        self::STATUS_PENDING,
+        self::STATUS_APPROVED,
+        self::STATUS_PO_CREATED,
+        self::STATUS_RECEIVED,
+        self::STATUS_PROCESSING_PAYMENT,
+        self::STATUS_PARTIALLY_PAID,
+    ];
+
+    public const ACTUAL_SPENT_STATUSES = [
+        self::STATUS_PAID,
+        self::STATUS_RECONCILED,
+    ];
+
     public const SPEND_STATUSES = [
         self::STATUS_APPROVED,
         self::STATUS_PO_CREATED,
@@ -48,6 +73,7 @@ class Requisition extends Model
     ];
 
     protected $connection = 'mongodb';
+
     protected $collection = 'requisitions';
 
     protected $hidden = [
@@ -55,13 +81,15 @@ class Requisition extends Model
     ];
 
     protected $fillable = [
-        'user_id', 'requester', 'department', 'justification', 'items',
+        'user_id', 'requester', 'department', 'category', 'justification', 'items',
         'subtotal', 'has_tax', 'tax_amount', 'total_price', 'total_price_usd',
         'currency', 'exchange_rate', 'cost_centers', 'status', 'approval_stage',
+        'approval_workflow', 'stage_history',
         'approval_token', 'approval_token_expires_at', 'attachment', 'is_over_budget',
-        'amount_paid', 'reason', 'invoice_attachment', 'invoice_amount',
+        'budget_status', 'amount_paid', 'reason', 'invoice_attachment', 'invoice_amount',
         'vendor_bank_code', 'vendor_account_number', 'vendor_account_name',
         'vendor_email', 'vendor_address', 'vendor_tax_id', 'vendor_payment_terms',
+        'submitted_at', 'approved_at', 'po_issued_at', 'received_at',
         'paid_by', 'paid_at', 'reconciled_by', 'reconciled_at',
         'xendit_disbursement_id', 'payment_failure_reason',
         'cancelled_by', 'cancelled_at',
@@ -80,6 +108,10 @@ class Requisition extends Model
         'invoice_amount' => 'float',
         'amount_paid' => 'float',
         'approval_token_expires_at' => 'datetime',
+        'submitted_at' => 'datetime',
+        'approved_at' => 'datetime',
+        'po_issued_at' => 'datetime',
+        'received_at' => 'datetime',
         'paid_at' => 'datetime',
         'reconciled_at' => 'datetime',
         'cancelled_at' => 'datetime',

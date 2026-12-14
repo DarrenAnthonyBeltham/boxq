@@ -7,6 +7,7 @@ import router from './router';
 
 import 'bootstrap/dist/css/bootstrap.min.css';
 import 'bootstrap';
+import './assets/boxq-ui.css';
 
 const app = createApp(App);
 const pinia = createPinia();
@@ -31,3 +32,9 @@ app.use(router);
 app.use(Toast, toastOptions);
 
 app.mount('#app');
+
+if ('serviceWorker' in navigator && import.meta.env.PROD) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+    });
+}

@@ -1,0 +1,81 @@
+name: BoxQ CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  backend:
+    name: Backend (Laravel + MongoDB)
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.3
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mongodb
+          coverage: none
+
+      - name: Install Composer dependencies
+        working-directory: boxq-api
+        run: composer install --no-interaction --prefer-dist --optimize-autoloader
+
+      - name: Prepare environment
+        working-directory: boxq-api
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+
+      - name: Run Pint lint check
+        working-directory: boxq-api
+        run: composer lint
+
+      - name: Run PHPUnit tests
+        working-directory: boxq-api
+        env:
+          DB_CONNECTION: mongodb
+          DB_URI: mongodb://127.0.0.1:27017
+          DB_DATABASE: boxq_testing
+          TELESCOPE_ENABLED: false
+        run: php artisan test
+
+  frontend:
+    name: Frontend (Vue 3 + TypeScript)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: boxq-app/package-lock.json
+
+      - name: Install dependencies
+        working-directory: boxq-app
+        run: npm ci
+
+      - name: Type check
+        working-directory: boxq-app
+        run: npm run type-check
+
+      - name: Lint
+        working-directory: boxq-app
+        run: npm run lint
+
+      - name: Unit tests
+        working-directory: boxq-app
+        run: npm run test:unit -- --run
+
+      - name: Production build
+        working-directory: boxq-app
+        run: npm run build

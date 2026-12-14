@@ -9,16 +9,18 @@ class PurchaseOrderPolicy
 {
     public function viewAny(User $user): bool
     {
-        return ! $user->isVendor();
+        return $user->isAdmin() || $user->isFinance() || $user->isManager() || $user->isVp();
     }
 
     public function view(User $user, PurchaseOrder $purchaseOrder): bool
     {
-        if ($user->isAdmin() || $user->isFinance()) {
+        if ($user->isAdmin() || $user->isFinance() || $user->isVp()) {
             return true;
         }
 
-        return $user->isManager() && $purchaseOrder->department === $user->department;
+        return $user->isManager()
+            && ($purchaseOrder->department === $user->department
+                || in_array($purchaseOrder->department, $user->delegatedDepartments(), true));
     }
 
     public function create(User $user): bool

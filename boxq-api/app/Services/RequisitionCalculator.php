@@ -4,9 +4,7 @@ namespace App\Services;
 
 class RequisitionCalculator
 {
-    public function __construct(private readonly ExchangeRateService $exchangeRates)
-    {
-    }
+    public function __construct(private readonly ExchangeRateService $exchangeRates) {}
 
     /**
      * @param  array<int, array<string, mixed>>  $items

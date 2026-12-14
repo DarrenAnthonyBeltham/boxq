@@ -21,8 +21,7 @@ class PurchaseOrderMail extends Mailable
         public PurchaseOrder $purchaseOrder,
         public Requisition $requisition,
         public Vendor $vendor
-    ) {
-    }
+    ) {}
 
     public function envelope(): Envelope
     {

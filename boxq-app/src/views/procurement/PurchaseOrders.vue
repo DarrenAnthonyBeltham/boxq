@@ -1,12 +1,21 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue';
+import { ref, onMounted, watch, computed } from 'vue';
+import { useToast } from 'vue-toastification';
 import api from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import PaginationBar from '../../components/PaginationBar.vue';
+import { useAuthStore } from '../../stores/auth';
+import { useI18n } from '../../i18n';
+import { formatMoney, formatShortId, getPoStatusBadge, openBlobInNewTab } from '../../utils/formatting';
 
 interface PurchaseOrder {
     _id?: string | { $oid: string };
     id?: string;
     po_number: string;
+    version?: number;
+    vendor_name?: string;
+    department?: string;
+    currency?: string;
     status: string;
     total_amount: number;
     pdf_url: string;
@@ -17,6 +26,7 @@ interface Requisition {
     _id?: string | { $oid: string };
     id?: string;
     department: string;
+    currency?: string;
     total_price: number;
     status: string;
 }
@@ -32,12 +42,19 @@ interface Identifiable {
     id?: string;
 }
 
+const toast = useToast();
+const authStore = useAuthStore();
+const { t } = useI18n();
+const canCreate = computed(() => ['admin', 'finance'].includes(authStore.userRole));
 const pos = ref<PurchaseOrder[]>([]);
 const approvedReqs = ref<Requisition[]>([]);
 const vendors = ref<Vendor[]>([]);
 const loading = ref(true);
 const showModal = ref(false);
 const submitting = ref(false);
+const searchQuery = ref('');
+const pagination = ref({ current_page: 1, last_page: 1, total: 0 });
+let searchTimeout: ReturnType<typeof setTimeout> | null = null;
 
 const form = ref({
     requisition_id: '',
@@ -50,19 +67,36 @@ const getSafeId = (item: Identifiable) => {
     return Math.random().toString();
 };
 
-const fetchData = async () => {
+const fetchData = async (page = 1) => {
+    loading.value = true;
     try {
-        const [poRes, reqRes, venRes] = await Promise.all([
-            api.get('/purchase-orders'),
-            api.get('/requisitions'),
-            api.get('/vendors')
-        ]);
-        
-        pos.value = poRes.data;
-        vendors.value = venRes.data;
-        approvedReqs.value = reqRes.data.filter((r: Requisition) => r.status === 'Approved');
-    } catch (error) {
-        console.error(error);
+        const poRes = await api.get('/purchase-orders', {
+            params: {
+                page,
+                search: searchQuery.value || undefined,
+            },
+        });
+
+        const poPayload = poRes.data;
+        pos.value = Array.isArray(poPayload) ? poPayload : (poPayload.data || []);
+        const meta = poPayload.meta || poPayload;
+        pagination.value = {
+            current_page: meta.current_page ?? 1,
+            last_page: meta.last_page ?? 1,
+            total: meta.total ?? pos.value.length,
+        };
+
+        if (canCreate.value) {
+            const [reqRes, venRes] = await Promise.all([
+                api.get('/requisitions', { params: { status: 'Approved', per_page: 100 } }),
+                api.get('/vendors', { params: { all: 1 } }),
+            ]);
+            vendors.value = Array.isArray(venRes.data) ? venRes.data : (venRes.data.data || []);
+            const reqList: Requisition[] = Array.isArray(reqRes.data) ? reqRes.data : (reqRes.data.data || []);
+            approvedReqs.value = reqList.filter((r: Requisition) => r.status === 'Approved');
+        }
+    } catch {
+        toast.error('Failed to load purchase orders.');
     } finally {
         loading.value = false;
     }
@@ -72,23 +106,36 @@ const generatePO = async () => {
     submitting.value = true;
     try {
         await api.post('/purchase-orders', form.value);
-        await fetchData();
+        toast.success('Purchase Order generated.');
+        await fetchData(1);
         showModal.value = false;
         form.value = { requisition_id: '', vendor_id: '' };
     } catch (error) {
-        console.error(error);
-        alert('Failed to generate PO.');
+        toast.error('Failed to generate PO.');
     } finally {
         submitting.value = false;
     }
 };
 
-const openPdf = (url: string) => {
-    window.open(`http://127.0.0.1:8000${url}`, '_blank');
+const openPdf = async (po: PurchaseOrder) => {
+    try {
+        const poId = getSafeId(po);
+        const response = await api.get(`/purchase-orders/${poId}/pdf`, { responseType: 'blob' });
+        openBlobInNewTab(new Blob([response.data], { type: 'application/pdf' }));
+    } catch {
+        toast.error('Failed to download PO PDF.');
+    }
 };
 
+const statusBadgeClass = (status: string) => getPoStatusBadge(status);
+
+watch(searchQuery, () => {
+    if (searchTimeout) clearTimeout(searchTimeout);
+    searchTimeout = setTimeout(() => fetchData(1), 350);
+});
+
 onMounted(() => {
-    fetchData();
+    fetchData(1);
 });
 </script>
 
@@ -100,53 +147,74 @@ export default {
 
 <template>
     <MainLayout>
-        <div class="d-flex justify-content-between align-items-center mb-4">
+        <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-3">
             <div>
-                <h3 class="fw-bold text-dark mb-1">Purchase Orders</h3>
-                <p class="text-muted mb-0">Generate and manage official vendor POs.</p>
+                <h3 class="fw-bold text-dark mb-1">{{ t('po.title') }}</h3>
+                <p class="text-muted mb-0">{{ t('po.subtitle') }}</p>
             </div>
-            <button @click="showModal = true" class="btn btn-primary shadow-sm px-4 fw-bold">
-                <i class="fa-solid fa-file-invoice me-2"></i>Create PO
-            </button>
+            <div class="d-flex gap-2 align-items-center flex-wrap">
+                <div class="input-group" style="width: 260px; max-width: 100%;">
+                    <span class="input-group-text bg-white border-end-0"><i class="fa-solid fa-magnifying-glass text-muted"></i></span>
+                    <input v-model="searchQuery" type="text" class="form-control border-start-0 ps-0" placeholder="Search PO #, vendor, dept...">
+                </div>
+                <button v-if="canCreate" @click="showModal = true" class="btn btn-primary shadow-sm px-4 fw-bold text-nowrap">
+                    <i class="fa-solid fa-file-invoice me-2"></i>Create PO
+                </button>
+            </div>
         </div>
 
         <div v-if="loading" class="text-center py-5">
             <div class="spinner-border text-secondary" role="status">
-                <span class="visually-hidden"></span>
+                <span class="visually-hidden">{{ t('common.loading') }}</span>
             </div>
         </div>
 
         <div v-else class="card border-0 shadow-sm rounded-3">
-            <div class="card-body p-0">
+            <div class="card-body p-0 table-responsive">
                 <table class="table table-hover align-middle mb-0">
                     <thead class="bg-light">
                         <tr>
                             <th class="ps-4 text-uppercase small fw-bold text-secondary py-3">PO Number</th>
+                            <th class="text-uppercase small fw-bold text-secondary py-3">Vendor</th>
                             <th class="text-uppercase small fw-bold text-secondary py-3">Date Generated</th>
                             <th class="text-uppercase small fw-bold text-secondary py-3">Amount</th>
                             <th class="text-uppercase small fw-bold text-secondary py-3">Status</th>
-                            <th class="text-uppercase small fw-bold text-secondary py-3 pe-4 text-end">Document</th>
+                            <th class="text-uppercase small fw-bold text-secondary py-3 pe-4 text-end">Actions</th>
                         </tr>
                     </thead>
                     <tbody>
                         <tr v-for="po in pos" :key="getSafeId(po)">
-                            <td class="ps-4 font-monospace fw-bold text-dark">{{ po.po_number }}</td>
+                            <td class="ps-4 font-monospace fw-bold text-dark">
+                                <router-link :to="`/purchase-orders/${getSafeId(po)}`" class="text-decoration-none text-primary">
+                                    {{ po.po_number }}
+                                </router-link>
+                                <span v-if="po.version && po.version > 1" class="badge bg-light text-dark border ms-1">v{{ po.version }}</span>
+                            </td>
+                            <td class="fw-medium">{{ po.vendor_name || '—' }}</td>
                             <td class="text-muted small">{{ new Date(po.created_at).toLocaleDateString() }}</td>
-                            <td class="fw-bold text-dark">${{ Number(po.total_amount).toLocaleString(undefined, {minimumFractionDigits: 2}) }}</td>
-                            <td><span class="badge bg-success bg-opacity-75">{{ po.status }}</span></td>
+                            <td class="fw-bold text-dark">{{ po.currency === 'IDR' ? 'Rp' : '$' }}{{ Number(po.total_amount).toLocaleString(undefined, {minimumFractionDigits: 2}) }}</td>
+                            <td><span class="badge" :class="statusBadgeClass(po.status)">{{ po.status }}</span></td>
                             <td class="pe-4 text-end">
-                                <button v-if="po.pdf_url" @click="openPdf(po.pdf_url)" class="btn btn-sm btn-outline-dark px-3 fw-bold">
+                                <router-link :to="`/purchase-orders/${getSafeId(po)}`" class="btn btn-sm btn-outline-primary me-1 fw-bold">
+                                    Manage
+                                </router-link>
+                                <button @click="openPdf(po)" class="btn btn-sm btn-outline-dark px-3 fw-bold">
                                     <i class="fa-solid fa-download me-1"></i> PDF
                                 </button>
-                                <span v-else class="text-muted small">Generating...</span>
                             </td>
                         </tr>
                         <tr v-if="pos.length === 0">
-                            <td colspan="5" class="text-center py-5 text-muted">No Purchase Orders generated yet.</td>
+                            <td colspan="6" class="text-center py-5 text-muted">No Purchase Orders generated yet.</td>
                         </tr>
                     </tbody>
                 </table>
             </div>
+            <PaginationBar
+                :current-page="pagination.current_page"
+                :last-page="pagination.last_page"
+                :total="pagination.total"
+                @change="fetchData"
+            />
         </div>
 
         <div v-if="showModal" class="modal-backdrop fade show" style="opacity: 0.5;"></div>
@@ -164,7 +232,7 @@ export default {
                                 <select v-model="form.requisition_id" class="form-select" required>
                                     <option value="" disabled>-- Select Requisition --</option>
                                     <option v-for="req in approvedReqs" :key="getSafeId(req)" :value="getSafeId(req)">
-                                        #{{ getSafeId(req).slice(-6).toUpperCase() }} - {{ req.department }} (${{ req.total_price }})
+                                        #{{ formatShortId(getSafeId(req)) }} - {{ req.department }} ({{ formatMoney(req.total_price, req.currency || 'USD') }})
                                     </option>
                                 </select>
                                 <div v-if="approvedReqs.length === 0" class="form-text text-danger mt-1">
@@ -197,7 +265,3 @@ export default {
         </div>
     </MainLayout>
 </template>
-
-<style scoped>
-.modal { background-color: rgba(0,0,0,0.1); }
-</style>

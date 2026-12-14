@@ -47,4 +47,30 @@ return [
         'base_url' => env('MINDEE_BASE_URL', 'https://api-v2.mindee.net'),
     ],
 
+    'google' => [
+        'client_id' => env('GOOGLE_CLIENT_ID'),
+        'client_secret' => env('GOOGLE_CLIENT_SECRET'),
+        'redirect' => env('GOOGLE_REDIRECT_URI'),
+    ],
+
+    'microsoft' => [
+        'client_id' => env('MICROSOFT_CLIENT_ID'),
+        'client_secret' => env('MICROSOFT_CLIENT_SECRET'),
+        'tenant' => env('MICROSOFT_TENANT_ID', 'common'),
+        'redirect' => env('MICROSOFT_REDIRECT_URI'),
+    ],
+
+    'saml' => [
+        'idp_entity_id' => env('SAML_IDP_ENTITY_ID'),
+        'sso_url' => env('SAML_SSO_URL'),
+        'idp_x509_cert' => env('SAML_IDP_X509_CERT'),
+        'sp_entity_id' => env('SAML_SP_ENTITY_ID'),
+        'redirect' => env('SAML_ACS_URL'),
+        'want_assertions_signed' => (bool) env('SAML_WANT_ASSERTIONS_SIGNED', true),
+        'want_messages_signed' => (bool) env('SAML_WANT_MESSAGES_SIGNED', false),
+        'email_attribute' => env('SAML_EMAIL_ATTRIBUTE'),
+        'name_attribute' => env('SAML_NAME_ATTRIBUTE'),
+        'allow_nameid_email_fallback' => (bool) env('SAML_ALLOW_NAMEID_EMAIL_FALLBACK', true),
+    ],
+
 ];

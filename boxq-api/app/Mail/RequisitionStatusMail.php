@@ -14,8 +14,11 @@ class RequisitionStatusMail extends Mailable
     use Queueable, SerializesModels;
 
     public Requisition $requisition;
+
     public string $title;
+
     public string $body;
+
     public ?string $url;
 
     public function __construct(Requisition $requisition, string $title, string $body, ?string $url = null)

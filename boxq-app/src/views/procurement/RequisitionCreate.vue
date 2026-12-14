@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from 'vue';
+import { ref, reactive, computed, onMounted, watch } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
+import { useToast } from 'vue-toastification';
 import axios from 'axios';
 import api from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import { useI18n } from '../../i18n';
+import { promptDialog } from '../../composables/useDialog';
 
 interface Product {
     _id?: string;
@@ -26,8 +29,47 @@ interface CostCenter {
 
 const router = useRouter();
 const route = useRoute();
+const toast = useToast();
+const { t } = useI18n();
 const draftId = route.query.id as string | undefined;
 const cloneId = route.query.clone_id as string | undefined;
+
+interface PurchaseTemplate {
+    id?: string;
+    _id?: string;
+    name: string;
+    category?: string;
+    currency: string;
+    has_tax: boolean;
+    justification?: string;
+    items: DraftItem[];
+    cost_centers?: CostCenter[];
+}
+
+interface VendorRecommendation {
+    vendor_id: string;
+    name: string;
+    email: string;
+    status: string;
+    compliance_status: string;
+    recommendation_score: number;
+    reasons: string[];
+}
+
+const templates = ref<PurchaseTemplate[]>([]);
+const selectedTemplateId = ref('');
+const vendorRecs = ref<VendorRecommendation[]>([]);
+const loadingVendorRecs = ref(false);
+const showVendorRecs = ref(false);
+const showRecurringModal = ref(false);
+const isSavingRecurring = ref(false);
+const defaultIdrRate = ref(15500);
+const recurringForm = ref({
+    name: '',
+    frequency: 'monthly',
+    next_run_at: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+    auto_submit: false,
+});
 
 const currentUser = ref({
     name: 'Loading...',
@@ -38,8 +80,10 @@ const products = ref<Product[]>([]);
 const attachmentFile = ref<File | null>(null);
 
 const availableDepartments = ['Engineering', 'HR', 'Finance', 'IT', 'Marketing', 'Sales', 'Operations'];
+const availableCategories = ['General', 'Hardware', 'Software', 'Office Supplies', 'Cloud & SaaS', 'Travel', 'Professional Services'];
 
 const form = reactive({
+    category: 'General',
     justification: '',
     currency: 'USD',
     exchange_rate: 15500,
@@ -52,8 +96,39 @@ const form = reactive({
 
 const budget = ref({
     limit: 0,
+    committed: 0,
     spent: 0,
-    remaining: 0
+    used: 0,
+    remaining: 0,
+    utilization_pct: 0,
+    soft_threshold_pct: 80,
+    hard_threshold_pct: 100,
+    enforcement_mode: 'hard_block',
+});
+
+const refreshBudget = async () => {
+    try {
+        const res = await api.get('/budget/current', {
+            params: { category: form.category || undefined },
+        });
+        budget.value = {
+            limit: res.data.limit ?? 0,
+            committed: res.data.committed ?? 0,
+            spent: res.data.spent ?? 0,
+            used: res.data.used ?? ((res.data.committed ?? 0) + (res.data.spent ?? 0)),
+            remaining: res.data.remaining ?? 0,
+            utilization_pct: res.data.utilization_pct ?? 0,
+            soft_threshold_pct: res.data.soft_threshold_pct ?? 80,
+            hard_threshold_pct: res.data.hard_threshold_pct ?? 100,
+            enforcement_mode: res.data.enforcement_mode ?? 'hard_block',
+        };
+    } catch {
+        // Keep defaults if unavailable.
+    }
+};
+
+watch(() => form.category, () => {
+    refreshBudget();
 });
 
 onMounted(async () => {
@@ -69,13 +144,21 @@ onMounted(async () => {
     }
 
     try {
-        const [productResponse, budgetResponse] = await Promise.all([
+        const [productResponse, tplResponse, metaResponse] = await Promise.all([
             api.get('/products'),
-            api.get('/budget/current').catch(() => ({ data: { limit: 0, spent: 0, remaining: 0 } }))
+            api.get('/requisition-templates').catch(() => ({ data: [] })),
+            api.get('/meta').catch(() => ({ data: {} })),
+            refreshBudget(),
         ]);
-        
-        products.value = productResponse.data;
-        budget.value = budgetResponse.data;
+
+        const metaRate = Number(metaResponse.data?.default_idr_rate);
+        if (Number.isFinite(metaRate) && metaRate > 0) {
+            defaultIdrRate.value = metaRate;
+            form.exchange_rate = metaRate;
+        }
+
+        products.value = Array.isArray(productResponse.data) ? productResponse.data : (productResponse.data.data || []);
+        templates.value = tplResponse.data || [];
 
         const targetId = draftId || cloneId;
 
@@ -83,9 +166,10 @@ onMounted(async () => {
             const targetResponse = await api.get(`/requisitions/${targetId}`);
             const targetData = targetResponse.data;
             
+            form.category = targetData.category || 'General';
             form.justification = targetData.justification || '';
             form.currency = targetData.currency || 'USD';
-            form.exchange_rate = targetData.exchange_rate || 15500;
+            form.exchange_rate = Number(targetData.exchange_rate) > 0 ? Number(targetData.exchange_rate) : defaultIdrRate.value;
             form.has_tax = targetData.has_tax !== undefined ? targetData.has_tax : true;
             
             if (targetData.items && targetData.items.length > 0) {
@@ -142,8 +226,98 @@ const handleFileUpload = (event: Event) => {
     }
 };
 
+const applyTemplate = () => {
+    const tpl = templates.value.find(t => (t.id || t._id) === selectedTemplateId.value);
+    if (!tpl) return;
+    form.category = tpl.category || 'General';
+    form.currency = tpl.currency || 'USD';
+    form.has_tax = tpl.has_tax !== undefined ? tpl.has_tax : true;
+    form.justification = tpl.justification || '';
+    if (tpl.items?.length) {
+        form.items = tpl.items.map(i => ({
+            productId: 'custom',
+            name: i.name,
+            price: i.price,
+            qty: i.qty,
+            isCustom: true,
+        }));
+    }
+    if (tpl.cost_centers?.length) {
+        form.cost_centers = tpl.cost_centers.map(cc => ({ ...cc }));
+    }
+    toast.info(`Loaded template "${tpl.name}".`);
+};
+
+const saveAsTemplate = async () => {
+    const name = await promptDialog({
+        title: 'Save Purchase Template',
+        message: 'Give this reusable purchase template a clear name for your department.',
+        placeholder: 'e.g. Standard Developer Laptop Kit',
+        confirmText: 'Save Template',
+    });
+    if (!name?.trim()) return;
+    try {
+        await api.post('/requisition-templates', {
+            name: name.trim(),
+            scope: 'department',
+            category: form.category,
+            currency: form.currency,
+            has_tax: form.has_tax,
+            justification: form.justification,
+            items: form.items.map(i => ({ name: i.name, price: i.price, qty: i.qty })),
+            cost_centers: form.cost_centers,
+        });
+        toast.success('Template saved for your department.');
+        const res = await api.get('/requisition-templates');
+        templates.value = res.data || [];
+    } catch {
+        toast.error('Failed to save template.');
+    }
+};
+
+const saveRecurringSchedule = async () => {
+    if (!recurringForm.value.name.trim() || isSavingRecurring.value) return;
+    isSavingRecurring.value = true;
+    try {
+        await api.post('/recurring-requisitions', {
+            ...recurringForm.value,
+            category: form.category,
+            payload: {
+                justification: form.justification,
+                currency: form.currency,
+                has_tax: form.has_tax,
+                items: form.items.map(i => ({ name: i.name, price: i.price, qty: i.qty })),
+                cost_centers: form.cost_centers,
+            },
+        });
+        toast.success(`Recurring ${recurringForm.value.frequency} request scheduled.`);
+        showRecurringModal.value = false;
+    } catch {
+        toast.error('Failed to schedule recurring request.');
+    } finally {
+        isSavingRecurring.value = false;
+    }
+};
+
 const addItem = () => form.items.push({ productId: '', name: '', price: 0, qty: 1, isCustom: false });
 const removeItem = (index: number) => { if (form.items.length > 1) form.items.splice(index, 1); };
+
+const fetchVendorRecommendations = async () => {
+    loadingVendorRecs.value = true;
+    showVendorRecs.value = true;
+    try {
+        const items = form.items.map(i => i.name.trim()).filter(Boolean);
+        const res = await api.post('/ai/vendor-recommendations', {
+            items,
+            category: form.category || undefined,
+        });
+        vendorRecs.value = res.data.recommendations || [];
+    } catch {
+        toast.error('Failed to fetch AI vendor recommendations.');
+    } finally {
+        loadingVendorRecs.value = false;
+    }
+};
 
 const addCostCenter = () => form.cost_centers.push({ department: 'Engineering', percentage: 0 });
 const removeCostCenter = (index: number) => { if (form.cost_centers.length > 1) form.cost_centers.splice(index, 1); };
@@ -165,17 +339,26 @@ const grandTotal = computed(() => {
 });
 
 const grandTotalUSD = computed(() => {
-    return form.currency === 'IDR' ? (grandTotal.value / form.exchange_rate) : grandTotal.value;
+    const rate = Math.max(1, Number(form.exchange_rate) || defaultIdrRate.value);
+    return form.currency === 'IDR' ? (grandTotal.value / rate) : grandTotal.value;
 });
 
-const isSoftWarning = computed(() => {
-    if (budget.value.limit === 0) return false;
-    return (budget.value.spent + grandTotalUSD.value) > budget.value.limit && grandTotalUSD.value <= budget.value.limit;
+const projectedUtilizationPct = computed(() => {
+    if (budget.value.limit <= 0) return 0;
+    return Math.round(((budget.value.used + grandTotalUSD.value) / budget.value.limit) * 10000) / 100;
 });
 
 const isHardBlock = computed(() => {
-    if (budget.value.limit === 0) return false;
-    return grandTotalUSD.value > budget.value.limit;
+    if (budget.value.limit <= 0) return false;
+    if (budget.value.enforcement_mode !== 'hard_block') return false;
+    const hardCap = budget.value.limit * ((budget.value.hard_threshold_pct || 100) / 100);
+    const remainingBeforeHardCap = Math.max(0, hardCap - budget.value.used);
+    return grandTotalUSD.value > remainingBeforeHardCap + 0.001;
+});
+
+const isSoftWarning = computed(() => {
+    if (budget.value.limit <= 0 || isHardBlock.value) return false;
+    return projectedUtilizationPct.value >= (budget.value.soft_threshold_pct || 80);
 });
 
 const isSubmitting = ref(false);
@@ -202,7 +385,7 @@ const submitRequest = async (targetStatus: 'Pending' | 'Draft') => {
         }
 
         if (isHardBlock.value) {
-            errorMessage.value = "Hard Block: This request exceeds your entire monthly department budget.";
+            errorMessage.value = "Hard Block: This request exceeds your remaining department budget.";
             return;
         }
     }
@@ -211,6 +394,7 @@ const submitRequest = async (targetStatus: 'Pending' | 'Draft') => {
     
     try {
         const formData = new FormData();
+        formData.append('category', form.category);
         formData.append('justification', form.justification);
         formData.append('status', targetStatus);
         formData.append('currency', form.currency);
@@ -277,24 +461,45 @@ export default {
 
 <template>
     <MainLayout>
-        <div class="mb-4 d-flex align-items-center gap-3">
-            <button @click="router.push('/')" class="btn btn-outline-secondary">
-                <i class="fa-solid fa-arrow-left"></i>
-            </button>
-            <div>
-                <h3 class="fw-bold text-dark mb-0">{{ draftId ? 'Edit Draft' : (cloneId ? 'Clone Request' : 'Create Request') }}</h3>
-                <p class="text-muted mb-0 small">{{ draftId ? 'Finish your saved draft.' : 'Submit a new purchase requisition for approval.' }}</p>
+        <div class="mb-4 d-flex justify-content-between align-items-center flex-wrap gap-3">
+            <div class="d-flex align-items-center gap-3">
+                <button @click="router.push('/')" class="btn btn-outline-secondary" aria-label="Back to dashboard">
+                    <i class="fa-solid fa-arrow-left" aria-hidden="true"></i>
+                </button>
+                <div>
+                    <h3 class="fw-bold text-dark mb-0">{{ draftId ? t('req.editDraft') : (cloneId ? t('req.cloneRequest') : t('req.createTitle')) }}</h3>
+                    <p class="text-muted mb-0 small">{{ draftId ? 'Finish your saved draft.' : 'Submit a new purchase requisition, load a template, or schedule recurring orders.' }}</p>
+                </div>
+            </div>
+            <div class="d-flex gap-2 align-items-center flex-wrap">
+                <select v-if="templates.length > 0" v-model="selectedTemplateId" @change="applyTemplate" class="form-select form-select-sm" style="width: 210px;">
+                    <option value="">{{ t('req.loadTemplate') }}</option>
+                    <option v-for="t in templates" :key="t.id || t._id" :value="t.id || t._id">{{ t.name }}</option>
+                </select>
+                <button type="button" @click="saveAsTemplate" class="btn btn-outline-secondary btn-sm fw-bold">
+                    <i class="fa-regular fa-bookmark me-1"></i>{{ t('req.saveTemplate') }}
+                </button>
+                <button type="button" @click="showRecurringModal = true" class="btn btn-outline-primary btn-sm fw-bold">
+                    <i class="fa-solid fa-repeat me-1"></i>{{ t('req.makeRecurring') }}
+                </button>
             </div>
         </div>
 
         <div v-if="budget.limit > 0" class="card border-0 shadow-sm mb-4 p-4 rounded-3">
-            <h6 class="fw-bold text-secondary mb-3 text-uppercase small">Department Budget Status (USD)</h6>
-            <div class="d-flex justify-content-between mb-1 small fw-bold">
-                <span>Spent: ${{ budget.spent.toLocaleString() }}</span>
-                <span>Limit: ${{ budget.limit.toLocaleString() }}</span>
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <h6 class="fw-bold text-secondary mb-0 text-uppercase small">Department Budget Status (USD)</h6>
+                <span class="badge bg-light text-dark border">
+                    Remaining: ${{ budget.remaining.toLocaleString() }} ({{ projectedUtilizationPct }}% projected)
+                </span>
+            </div>
+            <div class="d-flex justify-content-between flex-wrap gap-2 mb-2 small fw-bold">
+                <span class="text-primary">Actual Spent: ${{ budget.spent.toLocaleString() }}</span>
+                <span class="text-warning">Committed: ${{ budget.committed.toLocaleString() }}</span>
+                <span>Effective Limit: ${{ budget.limit.toLocaleString() }}</span>
             </div>
             <div class="progress" style="height: 10px;">
-                <div class="progress-bar bg-dark" role="progressbar" :style="`width: ${(budget.spent / budget.limit) * 100}%`"></div>
+                <div class="progress-bar bg-primary" role="progressbar" :style="`width: ${Math.min(100, (budget.spent / budget.limit) * 100)}%`"></div>
+                <div class="progress-bar bg-warning" role="progressbar" :style="`width: ${Math.min(100, (budget.committed / budget.limit) * 100)}%`"></div>
             </div>
         </div>
 
@@ -302,26 +507,36 @@ export default {
             <i class="fa-solid fa-circle-exclamation me-2"></i> {{ errorMessage }}
         </div>
 
-        <div v-if="isSoftWarning" class="alert alert-warning fw-bold border-0 shadow-sm mb-4 text-dark">
-            <i class="fa-solid fa-circle-info me-2"></i> Soft Warn: This purchase will push your department over its monthly budget. It will be flagged for review.
+        <div v-if="isHardBlock" class="alert alert-danger fw-bold border-0 shadow-sm mb-4">
+            <i class="fa-solid fa-ban me-2"></i> Hard Block: This request (${{ grandTotalUSD.toLocaleString(undefined, { maximumFractionDigits: 2 }) }}) exceeds your remaining available budget (${{ budget.remaining.toLocaleString() }}).
+        </div>
+
+        <div v-else-if="isSoftWarning" class="alert alert-warning fw-bold border-0 shadow-sm mb-4 text-dark">
+            <i class="fa-solid fa-circle-info me-2"></i> Soft Warning: This purchase brings budget utilization to {{ projectedUtilizationPct }}% (threshold: {{ budget.soft_threshold_pct }}%).
         </div>
 
         <div class="card border-0 shadow-sm p-4">
             <form>
-                <h6 class="text-uppercase text-muted small fw-bold mb-3">General Information</h6>
+                <h6 class="text-uppercase text-muted small fw-bold mb-3">{{ t('req.generalInfo') }}</h6>
                 <div class="row mb-4">
-                    <div class="col-md-6 mb-3 mb-md-0">
-                        <label class="form-label small fw-bold text-secondary">Requester Name</label>
+                    <div class="col-md-4 mb-3 mb-md-0">
+                        <label class="form-label small fw-bold text-secondary">{{ t('req.requesterName') }}</label>
                         <input :value="currentUser.name" type="text" class="form-control bg-light text-muted" disabled>
                     </div>
-                    <div class="col-md-6">
-                        <label class="form-label small fw-bold text-secondary">Department</label>
+                    <div class="col-md-4 mb-3 mb-md-0">
+                        <label class="form-label small fw-bold text-secondary">{{ t('req.department') }}</label>
                         <input :value="currentUser.department" type="text" class="form-control bg-light text-muted" disabled>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label small fw-bold text-secondary">{{ t('req.category') }}</label>
+                        <select v-model="form.category" class="form-select">
+                            <option v-for="cat in availableCategories" :key="cat" :value="cat">{{ cat }}</option>
+                        </select>
                     </div>
                 </div>
 
                 <div class="mb-4">
-                    <label class="form-label small fw-bold text-secondary">Business Justification</label>
+                    <label class="form-label small fw-bold text-secondary">{{ t('req.justification') }}</label>
                     <textarea v-model="form.justification" class="form-control" rows="3" placeholder="Explain why this purchase is necessary..."></textarea>
                 </div>
 
@@ -330,11 +545,17 @@ export default {
                     <input type="file" @change="handleFileUpload" class="form-control" accept=".pdf,.jpg,.jpeg,.png">
                 </div>
 
-                <div class="d-flex justify-content-between align-items-center mb-3">
-                    <h6 class="text-uppercase text-muted small fw-bold mb-0">Line Items</h6>
-                    <button type="button" @click="addItem" class="btn btn-sm btn-outline-primary">
-                        <i class="fa-solid fa-plus me-1"></i>Add Item
-                    </button>
+                <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+                    <h6 class="text-uppercase text-muted small fw-bold mb-0">{{ t('req.lineItems') }}</h6>
+                    <div class="d-flex gap-2">
+                        <button type="button" @click="fetchVendorRecommendations" class="btn btn-sm btn-outline-dark fw-bold" :disabled="loadingVendorRecs">
+                            <span v-if="loadingVendorRecs" class="spinner-border spinner-border-sm me-1"></span>
+                            <i v-else class="fa-solid fa-wand-magic-sparkles me-1"></i>{{ t('req.suggestVendors') }}
+                        </button>
+                        <button type="button" @click="addItem" class="btn btn-sm btn-outline-primary">
+                            <i class="fa-solid fa-plus me-1"></i>{{ t('req.addItem') }}
+                        </button>
+                    </div>
                 </div>
 
                 <div class="table-responsive mb-4">
@@ -381,7 +602,30 @@ export default {
                     </table>
                 </div>
 
-                <div class="row mb-4">
+                <div v-if="showVendorRecs" class="card border border-primary border-opacity-25 bg-primary bg-opacity-10 mb-4 p-3">
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <h6 class="small fw-bold text-dark mb-0"><i class="fa-solid fa-wand-magic-sparkles text-primary me-2"></i>AI Recommended Vendors</h6>
+                        <button type="button" class="btn-close btn-sm" @click="showVendorRecs = false"></button>
+                    </div>
+                    <div v-if="loadingVendorRecs" class="small text-muted py-2">Scoring vendors by contracted rates, KYC compliance, and OTIF/quality scorecard...</div>
+                    <div v-else-if="vendorRecs.length === 0" class="small text-muted py-2">No eligible active vendors found in directory.</div>
+                    <div v-else class="row g-2">
+                        <div v-for="rec in vendorRecs" :key="rec.vendor_id" class="col-md-6">
+                            <div class="bg-white rounded p-2 px-3 border h-100">
+                                <div class="d-flex justify-content-between align-items-center mb-1">
+                                    <span class="fw-bold small text-dark">{{ rec.name }}</span>
+                                    <span class="badge bg-primary">{{ rec.recommendation_score }}/100</span>
+                                </div>
+                                <div class="text-muted mb-1" style="font-size: 0.75rem;">{{ rec.email }}</div>
+                                <div class="d-flex flex-wrap gap-1">
+                                    <span v-for="(reason, rIdx) in rec.reasons" :key="rIdx" class="badge bg-light text-dark border" style="font-size: 0.7rem;">{{ reason }}</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="row g-4 mb-4">
                     <div class="col-md-7">
                         <div class="d-flex justify-content-between align-items-center mb-3">
                             <h6 class="text-uppercase text-muted small fw-bold mb-0">Cost Center Allocation</h6>
@@ -420,7 +664,7 @@ export default {
                             
                             <div v-if="form.currency === 'USD'" class="mb-3 d-flex justify-content-between align-items-center">
                                 <span class="text-muted small">IDR Exchange Rate</span>
-                                <input v-model.number="form.exchange_rate" type="number" class="form-control form-control-sm w-50 text-end">
+                                <input v-model.number="form.exchange_rate" type="number" min="1" class="form-control form-control-sm w-50 text-end">
                             </div>
 
                             <div class="mb-2 d-flex justify-content-between align-items-center">
@@ -451,15 +695,57 @@ export default {
 
                 <div class="d-flex justify-content-end gap-2 mt-4 pt-3 border-top">
                     <button type="button" @click="submitRequest('Draft')" class="btn btn-outline-secondary px-4 py-2 fw-bold" :disabled="isSubmitting">
-                        <i class="fa-solid fa-floppy-disk me-2"></i> Save Draft
+                        <i class="fa-solid fa-floppy-disk me-2"></i> {{ t('req.saveDraft') }}
                     </button>
                     <button type="button" @click="submitRequest('Pending')" class="btn btn-primary px-4 py-2 fw-bold" :disabled="isSubmitting || isHardBlock || form.items.length === 0">
                         <span v-if="isSubmitting" class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span>
                         <i v-else class="fa-solid fa-paper-plane me-2"></i>
-                        {{ isSubmitting ? 'Submitting...' : 'Submit Request' }}
+                        {{ isSubmitting ? t('common.loading') : t('req.submitRequest') }}
                     </button>
                 </div>
             </form>
+        </div>
+        <!-- Recurring Schedule Modal -->
+        <div v-if="showRecurringModal" class="modal-backdrop fade show" style="opacity: 0.5;"></div>
+        <div v-if="showRecurringModal" class="modal d-block" tabindex="-1" @click.self="showRecurringModal = false">
+            <div class="modal-dialog modal-dialog-centered">
+                <div class="modal-content border-0 shadow-lg rounded-4">
+                    <div class="modal-header bg-dark text-white">
+                        <h5 class="modal-title fw-bold">Schedule Recurring Purchase Request</h5>
+                        <button type="button" class="btn-close btn-close-white" @click="showRecurringModal = false"></button>
+                    </div>
+                    <div class="modal-body p-4">
+                        <div class="mb-3">
+                            <label class="form-label small fw-bold text-secondary">Schedule Name</label>
+                            <input v-model="recurringForm.name" class="form-control" placeholder="e.g. Monthly Cloud Hosting">
+                        </div>
+                        <div class="row g-2 mb-3">
+                            <div class="col-6">
+                                <label class="form-label small fw-bold text-secondary">Frequency</label>
+                                <select v-model="recurringForm.frequency" class="form-select">
+                                    <option value="weekly">Weekly</option>
+                                    <option value="monthly">Monthly</option>
+                                    <option value="quarterly">Quarterly</option>
+                                </select>
+                            </div>
+                            <div class="col-6">
+                                <label class="form-label small fw-bold text-secondary">First Run Date</label>
+                                <input v-model="recurringForm.next_run_at" type="date" class="form-control">
+                            </div>
+                        </div>
+                        <div class="form-check">
+                            <input id="recAutoSub" v-model="recurringForm.auto_submit" type="checkbox" class="form-check-input">
+                            <label for="recAutoSub" class="form-check-label small">Automatically submit for approval (unchecked = create Draft)</label>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-light" @click="showRecurringModal = false">Cancel</button>
+                        <button type="button" class="btn btn-dark fw-bold" @click="saveRecurringSchedule" :disabled="isSavingRecurring || !recurringForm.name.trim()">
+                            <span v-if="isSavingRecurring" class="spinner-border spinner-border-sm me-2"></span>Save Schedule
+                        </button>
+                    </div>
+                </div>
+            </div>
         </div>
     </MainLayout>
 </template>

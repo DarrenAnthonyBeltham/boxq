@@ -34,6 +34,13 @@ return [
         'tolerance' => (float) env('BOXQ_PAYMENT_TOLERANCE', 1.0),
     ],
 
+    'matching' => [
+        'price_tolerance_pct' => (float) env('BOXQ_MATCH_PRICE_TOLERANCE_PCT', 2.0),
+        'qty_tolerance_pct' => (float) env('BOXQ_MATCH_QTY_TOLERANCE_PCT', 0.0),
+        'amount_tolerance_usd' => (float) env('BOXQ_MATCH_AMOUNT_TOLERANCE_USD', 5.0),
+        'enforce_on_payment' => filter_var(env('BOXQ_ENFORCE_3WAY_MATCH', true), FILTER_VALIDATE_BOOLEAN),
+    ],
+
     'attachments' => [
         'disk' => env('BOXQ_ATTACHMENT_DISK', env('FILESYSTEM_DISK', 'local')),
         'max_kb' => (int) env('BOXQ_ATTACHMENT_MAX_KB', 5120),

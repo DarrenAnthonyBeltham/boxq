@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted } from 'vue';
 import { useRouter } from 'vue-router';
+import { useToast } from 'vue-toastification';
+import axios from 'axios';
 import api from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import CsvImportModal from '../../components/CsvImportModal.vue';
+import { confirmDialog } from '../../composables/useDialog';
+import { useI18n } from '../../i18n';
 
 interface Product {
     _id?: string;
@@ -16,9 +21,13 @@ interface Product {
 }
 
 const router = useRouter();
+const toast = useToast();
+const { t } = useI18n();
 const products = ref<Product[]>([]);
 const loading = ref(true);
+const isSubmitting = ref(false);
 const showForm = ref(false);
+const showCsvModal = ref(false);
 const isEditing = ref(false);
 const currentEditId = ref<string | null>(null);
 
@@ -49,10 +58,10 @@ onMounted(async () => {
 const fetchProducts = async () => {
     loading.value = true;
     try {
-        const response = await api.get('/products');
-        products.value = response.data;
-    } catch (error) {
-        console.error(error);
+        const response = await api.get('/products', { params: { include_inactive: 1 } });
+        products.value = Array.isArray(response.data) ? response.data : (response.data?.data || []);
+    } catch {
+        toast.error('Failed to load products.');
     } finally {
         loading.value = false;
     }
@@ -88,28 +97,43 @@ const resetForm = () => {
 };
 
 const submitForm = async () => {
+    isSubmitting.value = true;
     try {
         if (isEditing.value && currentEditId.value) {
             await api.put(`/products/${currentEditId.value}`, form);
+            toast.success('Product updated.');
         } else {
             await api.post('/products', form);
+            toast.success('Product added to catalog.');
         }
         await fetchProducts();
         resetForm();
-    } catch (error) {
-        alert("Failed to save product. Please check your data and ensure the SKU is unique.");
+    } catch (error: unknown) {
+        const msg = axios.isAxiosError(error)
+            ? (error.response?.data?.message || 'Failed to save product. Please ensure the SKU is unique.')
+            : 'Failed to save product. Please ensure the SKU is unique.';
+        toast.error(msg);
+    } finally {
+        isSubmitting.value = false;
     }
 };
 
 const deleteProduct = async (id: string | undefined) => {
     if (!id) return;
-    if (!confirm("Are you sure you want to permanently delete this product?")) return;
-    
+    const confirmed = await confirmDialog({
+        title: 'Delete Product',
+        message: 'Are you sure you want to permanently delete this product from the catalog?',
+        confirmText: 'Delete',
+        danger: true,
+    });
+    if (!confirmed) return;
+
     try {
         await api.delete(`/products/${id}`);
+        toast.success('Product deleted.');
         await fetchProducts();
-    } catch (error) {
-        alert("Failed to delete product.");
+    } catch {
+        toast.error('Failed to delete product.');
     }
 };
 </script>
@@ -122,14 +146,19 @@ export default {
 
 <template>
     <MainLayout>
-        <div class="d-flex justify-content-between align-items-center mb-4">
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4">
             <div>
-                <h3 class="fw-bold text-dark mb-1">Product Management</h3>
+                <h3 class="fw-bold text-dark mb-1">{{ t('nav.manageCatalog') }}</h3>
                 <p class="text-muted mb-0">Admin controls for the purchasing catalog.</p>
             </div>
-            <button v-if="!showForm" @click="openAddForm" class="btn btn-dark shadow-sm">
-                <i class="fa-solid fa-plus me-2"></i>Add Product
-            </button>
+            <div v-if="!showForm" class="d-flex flex-wrap gap-2">
+                <button @click="showCsvModal = true" class="btn btn-outline-dark">
+                    <i class="fa-solid fa-file-import me-2"></i>Import CSV
+                </button>
+                <button @click="openAddForm" class="btn btn-dark shadow-sm">
+                    <i class="fa-solid fa-plus me-2"></i>Add Product
+                </button>
+            </div>
         </div>
 
         <div v-if="showForm" class="card border-0 shadow-sm p-4 mb-4">
@@ -164,15 +193,17 @@ export default {
                     <label class="form-check-label small fw-bold text-secondary" for="activeSwitch">Item is Active and Purchasable</label>
                 </div>
                 <div class="d-flex gap-2">
-                    <button type="submit" class="btn btn-primary px-4">Save Product</button>
-                    <button type="button" @click="resetForm" class="btn btn-outline-secondary px-4">Cancel</button>
+                    <button type="submit" class="btn btn-primary px-4" :disabled="isSubmitting">
+                        <span v-if="isSubmitting" class="spinner-border spinner-border-sm me-2"></span>Save Product
+                    </button>
+                    <button type="button" @click="resetForm" class="btn btn-outline-secondary px-4" :disabled="isSubmitting">{{ t('common.cancel') }}</button>
                 </div>
             </form>
         </div>
 
         <div v-if="loading" class="text-center py-5">
             <div class="spinner-border text-secondary" role="status">
-                <span class="visually-hidden"></span>
+                <span class="visually-hidden">{{ t('common.loading') }}</span>
             </div>
         </div>
 
@@ -190,6 +221,9 @@ export default {
                         </tr>
                     </thead>
                     <tbody>
+                        <tr v-if="products.length === 0">
+                            <td colspan="6" class="text-center py-5 text-muted">No catalog products yet. Click "Add Product" or "Import CSV" to populate the catalog.</td>
+                        </tr>
                         <tr v-for="product in products" :key="product._id || product.id">
                             <td class="ps-4 font-monospace small text-muted">{{ product.sku }}</td>
                             <td class="fw-bold text-dark">{{ product.name }}</td>
@@ -199,12 +233,12 @@ export default {
                                 <span v-if="product.is_active" class="badge bg-success bg-opacity-75">Active</span>
                                 <span v-else class="badge bg-danger bg-opacity-75">Inactive</span>
                             </td>
-                            <td class="text-end pe-4">
-                                <button @click="openEditForm(product)" class="btn btn-sm btn-outline-primary me-2">
-                                    <i class="fa-solid fa-pen"></i>
+                            <td class="text-end pe-4 text-nowrap">
+                                <button @click="openEditForm(product)" class="btn btn-sm btn-outline-primary me-2" :aria-label="`Edit ${product.name}`">
+                                    <i class="fa-solid fa-pen" aria-hidden="true"></i>
                                 </button>
-                                <button @click="deleteProduct(product._id || product.id)" class="btn btn-sm btn-outline-danger">
-                                    <i class="fa-solid fa-trash"></i>
+                                <button @click="deleteProduct(product._id || product.id)" class="btn btn-sm btn-outline-danger" :aria-label="`Delete ${product.name}`">
+                                    <i class="fa-solid fa-trash" aria-hidden="true"></i>
                                 </button>
                             </td>
                         </tr>
@@ -212,5 +246,6 @@ export default {
                 </table>
             </div>
         </div>
+        <CsvImportModal resource="products" :show="showCsvModal" @close="showCsvModal = false" @imported="fetchProducts" />
     </MainLayout>
 </template>

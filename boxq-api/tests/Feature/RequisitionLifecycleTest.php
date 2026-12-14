@@ -2,17 +2,18 @@
 
 namespace Tests\Feature;
 
-use App\Models\AuditLog;
 use App\Models\Budget;
-use App\Models\Notification;
 use App\Models\PersonalAccessToken;
 use App\Models\Requisition;
 use App\Models\User;
 use Illuminate\Support\Facades\Http;
+use Tests\Concerns\CleansMongoCollections;
 use Tests\TestCase;
 
 class RequisitionLifecycleTest extends TestCase
 {
+    use CleansMongoCollections;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -26,16 +27,6 @@ class RequisitionLifecycleTest extends TestCase
     {
         $this->cleanCollections();
         parent::tearDown();
-    }
-
-    private function cleanCollections(): void
-    {
-        User::query()->delete();
-        PersonalAccessToken::query()->delete();
-        Requisition::query()->delete();
-        Budget::query()->delete();
-        AuditLog::query()->delete();
-        Notification::query()->delete();
     }
 
     private function createUser(string $role, string $department = 'Engineering', string $email = ''): User
@@ -54,6 +45,7 @@ class RequisitionLifecycleTest extends TestCase
     private function tokenFor(User $user): string
     {
         $plain = $user->generateTokenString();
+        /** @var PersonalAccessToken $token */
         $token = $user->tokens()->create([
             'name' => 'api',
             'token' => hash('sha256', $plain),
@@ -126,21 +118,19 @@ class RequisitionLifecycleTest extends TestCase
             ]);
 
         $response->assertStatus(422)
-            ->assertJson([
-                'message' => 'This request exceeds your entire monthly department budget.',
-            ]);
+            ->assertJsonPath('message', 'This request exceeds your remaining department budget.');
     }
 
     public function test_multi_stage_approval_from_manager_to_vp_to_finance_director(): void
     {
         $employee = $this->createUser(User::ROLE_EMPLOYEE, 'Engineering', 'emp@example.com');
         $manager = $this->createUser(User::ROLE_MANAGER, 'Engineering', 'mgr@example.com');
-        $admin = $this->createUser(User::ROLE_ADMIN, 'Operations', 'admin@example.com');
+        $vp = $this->createUser(User::ROLE_VP, 'Operations', 'vp@example.com');
         $finance = $this->createUser(User::ROLE_FINANCE, 'Finance', 'fin@example.com');
 
         $empToken = $this->tokenFor($employee);
         $mgrToken = $this->tokenFor($manager);
-        $adminToken = $this->tokenFor($admin);
+        $vpToken = $this->tokenFor($vp);
         $finToken = $this->tokenFor($finance);
 
         $create = $this->withHeader('Authorization', 'Bearer '.$empToken)
@@ -170,8 +160,8 @@ class RequisitionLifecycleTest extends TestCase
             ->assertJsonPath('status', Requisition::STATUS_PENDING)
             ->assertJsonPath('approval_stage', 'VP');
 
-        // VP (Admin) approves -> advances to Finance Director
-        $this->asToken($adminToken)
+        // VP approves -> advances to Finance Director
+        $this->asToken($vpToken)
             ->patchJson('/api/requisitions/'.$id.'/status', ['status' => 'Approved'])
             ->assertStatus(200)
             ->assertJsonPath('status', Requisition::STATUS_PENDING)

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue';
+import { useToast } from 'vue-toastification';
 import api from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import { useI18n } from '../../i18n';
 
 interface Product {
     _id?: string;
@@ -14,6 +16,8 @@ interface Product {
     is_active: boolean;
 }
 
+const toast = useToast();
+const { t } = useI18n();
 const products = ref<Product[]>([]);
 const loading = ref(true);
 const searchQuery = ref('');
@@ -21,9 +25,9 @@ const searchQuery = ref('');
 const fetchProducts = async () => {
     try {
         const response = await api.get('/products');
-        products.value = response.data;
-    } catch (error) {
-        console.error("Error fetching products:", error);
+        products.value = Array.isArray(response.data) ? response.data : (response.data?.data || []);
+    } catch {
+        toast.error('Failed to load catalog products.');
     } finally {
         loading.value = false;
     }
@@ -53,19 +57,19 @@ export default {
 
 <template>
     <MainLayout>
-        <div class="d-flex justify-content-between align-items-center mb-4">
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4">
             <div>
-                <h3 class="fw-bold text-dark mb-1">Product Catalog</h3>
+                <h3 class="fw-bold text-dark mb-1">{{ t('nav.catalog') }}</h3>
                 <p class="text-muted mb-0">Browse approved items for requisition.</p>
             </div>
-            <div class="w-25">
+            <div style="width: 280px; max-width: 100%;">
                 <input v-model="searchQuery" type="text" class="form-control shadow-sm" placeholder="Search by name, SKU, or category...">
             </div>
         </div>
 
         <div v-if="loading" class="text-center py-5">
             <div class="spinner-border text-primary" role="status">
-                <span class="visually-hidden"></span>
+                <span class="visually-hidden">{{ t('common.loading') }}</span>
             </div>
         </div>
 
@@ -87,6 +91,7 @@ export default {
                         <p class="card-text text-muted small mb-4">{{ product.description }}</p>
                         <div class="mt-auto d-flex justify-content-between align-items-center pt-3 border-top">
                             <h5 class="fw-bold text-primary mb-0">${{ Number(product.price).toFixed(2) }}</h5>
+                            <router-link to="/create" class="btn btn-sm btn-outline-primary fw-bold">Request Item</router-link>
                         </div>
                     </div>
                 </div>
