@@ -2,8 +2,10 @@
 
 namespace App\Services;
 
+use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\Requisition;
+use App\Models\SavingsRecord;
 use App\Models\User;
 use DomainException;
 use Illuminate\Contracts\Cache\LockTimeoutException;
@@ -17,7 +19,8 @@ class PaymentService
 {
     public function __construct(
         private readonly RequisitionNotifier $notifier,
-        private readonly BudgetService $budgets
+        private readonly BudgetService $budgets,
+        private readonly WebhookDispatcher $webhooks
     ) {}
 
     public function initiate(Requisition $requisition, User $user, float $amount, ?string $note = null, ?Payment $existingPayment = null): Payment
@@ -61,6 +64,18 @@ class PaymentService
 
         if (empty($requisition->invoice_attachment) || empty($requisition->vendor_bank_code) || empty($requisition->vendor_account_number)) {
             throw new DomainException('The invoice and vendor bank details must be on file before paying.');
+        }
+
+        $linkedInvoice = $existingPayment?->invoice_id
+            ? Invoice::query()->find($existingPayment->invoice_id)
+            : Invoice::query()
+                ->where('requisition_id', (string) $requisition->getKey())
+                ->where('status', '!=', Invoice::STATUS_DISPUTED)
+                ->orderBy('created_at', 'desc')
+                ->first();
+
+        if ($linkedInvoice && (bool) config('boxq.matching.enforce_on_payment', true) && ! $linkedInvoice->isPayable()) {
+            throw new DomainException('Invoice has a 3-way match exception and requires Finance Director override before paying.');
         }
 
         $remaining = $requisition->remainingIdr();
@@ -119,6 +134,7 @@ class PaymentService
 
         try {
             $response = Http::withBasicAuth($secretKey, '')
+                ->withHeaders(['X-IDEMPOTENCY-KEY' => $externalId])
                 ->timeout(30)
                 ->retry(2, 200)
                 ->acceptJson()
@@ -161,7 +177,6 @@ class PaymentService
         $requisition->xendit_disbursement_id = $data['id'] ?? null;
         $requisition->status = Requisition::STATUS_PROCESSING_PAYMENT;
         $requisition->paid_by = $user->name;
-        $requisition->paid_at = now();
         $requisition->payment_failure_reason = null;
 
         if ($note) {
@@ -251,12 +266,46 @@ class PaymentService
             $requisition->status = $requisition->amount_paid + $tolerance >= $requisition->expectedInvoiceIdr()
                 ? Requisition::STATUS_PAID
                 : Requisition::STATUS_PARTIALLY_PAID;
+            $requisition->paid_at = now();
             $requisition->payment_failure_reason = null;
             $requisition->save();
 
+            // Sync linked Invoice payment state so Aging Payables & Forecast stay accurate
+            $invoice = $payment->invoice_id
+                ? Invoice::query()->find($payment->invoice_id)
+                : Invoice::query()
+                    ->where('requisition_id', (string) $requisition->getKey())
+                    ->whereIn('status', [Invoice::STATUS_APPROVED_FOR_PAYMENT, Invoice::STATUS_PARTIALLY_PAID, Invoice::STATUS_SUBMITTED])
+                    ->orderBy('created_at', 'desc')
+                    ->first();
+
+            if ($invoice) {
+                $fxRate = max(1.0, (float) ($requisition->exchange_rate ?: config('boxq.currency.default_idr_rate', 15500)));
+                $invCurrency = strtoupper((string) ($invoice->currency ?: 'USD'));
+                $paidInInvoiceCurrency = $invCurrency === 'USD'
+                    ? round((float) $payment->amount / $fxRate, 2)
+                    : (float) $payment->amount;
+                $invTolerance = $invCurrency === 'USD' ? 0.05 : $tolerance;
+                $invoice->amount_paid = round((float) ($invoice->amount_paid ?? 0) + $paidInInvoiceCurrency, 2);
+                $invoice->status = $invoice->remainingAmount() <= $invTolerance
+                    ? Invoice::STATUS_PAID
+                    : Invoice::STATUS_PARTIALLY_PAID;
+                $invoice->save();
+            }
+
             if ($requisition->status === Requisition::STATUS_PAID) {
                 $this->budgets->consume($requisition);
+                $this->syncRealizedSavings($requisition);
             }
+
+            $this->webhooks->dispatchEvent('payment.completed', [
+                'requisition_id' => (string) $requisition->getKey(),
+                'payment_id' => (string) $payment->getKey(),
+                'amount' => (float) $payment->amount,
+                'currency' => (string) ($payment->currency ?: 'IDR'),
+                'status' => $requisition->status,
+                'summary' => "Payment completed for requisition #{$requisition->getKey()} ({$payment->amount} IDR).",
+            ]);
 
             $this->notifier->paid($requisition);
 
@@ -287,5 +336,18 @@ class PaymentService
         $requisition->save();
 
         $this->notifier->paymentFailed($requisition, $message);
+    }
+
+    private function syncRealizedSavings(Requisition $requisition): void
+    {
+        $fxRate = max(1.0, (float) ($requisition->exchange_rate ?: config('boxq.currency.default_idr_rate', 15500)));
+        $actualPaidUsd = round(((float) $requisition->amount_paid) / $fxRate, 2);
+
+        $records = SavingsRecord::query()->where('requisition_id', (string) $requisition->getKey())->get();
+        foreach ($records as $record) {
+            $record->actual_paid_usd = $actualPaidUsd;
+            $record->realized_savings_usd = round(max(0.0, (float) $record->baseline_amount_usd - $actualPaidUsd), 2);
+            $record->save();
+        }
     }
 }

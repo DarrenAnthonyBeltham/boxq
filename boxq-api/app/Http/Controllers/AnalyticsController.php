@@ -27,11 +27,11 @@ class AnalyticsController extends Controller
         $this->authorize('viewAny', Requisition::class);
 
         $user = $request->user();
-        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isManager() && ! $user->isVp()) {
+        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isManager() && ! $user->isVp() && ! $user->hasPermission('analytics.view')) {
             return response()->json(['message' => 'Analytics are restricted to managers, VPs, finance, and admins.'], 403);
         }
 
-        $filter = AnalyticsFilter::fromRequest($request);
+        $filter = $this->scopedFilter($request);
 
         return response()->json($this->analyticsService->getDashboardStats($filter));
     }
@@ -39,7 +39,7 @@ class AnalyticsController extends Controller
     public function drilldown(Request $request): JsonResponse
     {
         $user = $request->user();
-        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isManager() && ! $user->isVp()) {
+        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isManager() && ! $user->isVp() && ! $user->hasPermission('analytics.view')) {
             return response()->json(['message' => 'Unauthorized.'], 403);
         }
 
@@ -48,7 +48,7 @@ class AnalyticsController extends Controller
             'value' => ['required', 'string', 'max:255'],
         ]);
 
-        $filter = AnalyticsFilter::fromRequest($request);
+        $filter = $this->scopedFilter($request);
 
         return response()->json(
             $this->analyticsService->drilldown(
@@ -63,11 +63,11 @@ class AnalyticsController extends Controller
     public function report(Request $request, string $slug): JsonResponse
     {
         $user = $request->user();
-        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isManager() && ! $user->isVp()) {
+        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isManager() && ! $user->isVp() && ! $user->hasPermission('analytics.view')) {
             return response()->json(['message' => 'Unauthorized.'], 403);
         }
 
-        $filter = AnalyticsFilter::fromRequest($request);
+        $filter = $this->scopedFilter($request);
 
         try {
             return response()->json($this->reportsService->run($slug, $filter));
@@ -78,6 +78,10 @@ class AnalyticsController extends Controller
 
     public function auditLogs(Request $request, Requisition $requisition)
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         $this->authorize('view', $requisition);
 
         return AuditLogResource::collection(
@@ -91,7 +95,7 @@ class AnalyticsController extends Controller
     public function exportCsv(Request $request)
     {
         $user = $request->user();
-        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isVp()) {
+        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isVp() && ! $user->hasPermission('analytics.export')) {
             return response()->json(['message' => 'Only finance, VPs, and admins can export financial data.'], 403);
         }
 
@@ -185,7 +189,7 @@ class AnalyticsController extends Controller
 
             $query->chunk(500, function ($requisitions) use ($file) {
                 foreach ($requisitions as $requisition) {
-                    fputcsv($file, [
+                    fputcsv($file, array_map([$this, 'csvSafe'], [
                         (string) $requisition->getKey(),
                         $requisition->requester,
                         $requisition->department,
@@ -200,7 +204,7 @@ class AnalyticsController extends Controller
                         $requisition->created_at,
                         $requisition->approved_at,
                         $requisition->paid_at,
-                    ]);
+                    ]));
                 }
             });
 
@@ -210,7 +214,12 @@ class AnalyticsController extends Controller
 
     public function listViews(Request $request): JsonResponse
     {
-        $userId = (string) $request->user()->getKey();
+        $user = $request->user();
+        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isManager() && ! $user->isVp() && ! $user->hasPermission('analytics.view')) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
+        $userId = (string) $user->getKey();
         $views = SavedAnalyticsView::query()
             ->where(function ($q) use ($userId) {
                 $q->where('user_id', $userId)->orWhere('is_shared', true);
@@ -223,6 +232,11 @@ class AnalyticsController extends Controller
 
     public function storeView(Request $request): JsonResponse
     {
+        $user = $request->user();
+        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isManager() && ! $user->isVp() && ! $user->hasPermission('analytics.view')) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:120'],
             'report_type' => ['nullable', 'string', 'max:80'],
@@ -231,15 +245,55 @@ class AnalyticsController extends Controller
         ]);
 
         $view = SavedAnalyticsView::create([
-            'user_id' => (string) $request->user()->getKey(),
-            'user_name' => $request->user()->name,
+            'user_id' => (string) $user->getKey(),
+            'user_name' => $user->name,
             'name' => strip_tags((string) $validated['name']),
             'report_type' => (string) ($validated['report_type'] ?? 'dashboard'),
-            'is_shared' => (bool) ($validated['is_shared'] ?? false),
+            'is_shared' => ($user->isAdmin() || $user->isFinance() || $user->isVp()) && (bool) ($validated['is_shared'] ?? false),
             'filters' => $validated['filters'],
         ]);
 
         return response()->json($view, 201);
+    }
+
+    private function scopedFilter(Request $request): AnalyticsFilter
+    {
+        $filter = AnalyticsFilter::fromRequest($request);
+        $user = $request->user();
+
+        if ($user->isManager() && ! $user->isAdmin() && ! $user->isFinance() && ! $user->isVp()) {
+            $allowedDepts = array_values(array_unique(array_filter(array_merge([$user->department], $user->delegatedDepartments()))));
+            $requested = $filter->departments !== []
+                ? array_values(array_intersect($filter->departments, $allowedDepts))
+                : $allowedDepts;
+
+            return new AnalyticsFilter(
+                dateFrom: $filter->dateFrom,
+                dateTo: $filter->dateTo,
+                dateBasis: $filter->dateBasis,
+                compareMode: $filter->compareMode,
+                departments: $requested !== [] ? $requested : $allowedDepts,
+                vendors: $filter->vendors,
+                categories: $filter->categories,
+                statuses: $filter->statuses,
+                currencies: $filter->currencies,
+            );
+        }
+
+        return $filter;
+    }
+
+    private function csvSafe(mixed $value): mixed
+    {
+        if (! is_string($value)) {
+            return $value;
+        }
+
+        if ($value !== '' && in_array($value[0], ['=', '+', '-', '@', "\t", "\r"], true)) {
+            return "'".$value;
+        }
+
+        return $value;
     }
 
     public function deleteView(Request $request, SavedAnalyticsView $view): JsonResponse

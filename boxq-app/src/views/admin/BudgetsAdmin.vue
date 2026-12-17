@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, watch } from 'vue';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import { useAuthStore } from '../../stores/auth';
-import { formatShortId } from '../../utils/formatting';
+import { useI18n } from '../../i18n';
+import { formatMoney, formatShortId } from '../../utils/formatting';
 
 interface BudgetItem {
     id: string;
@@ -54,6 +55,7 @@ interface TransferRecord {
 
 const toast = useToast();
 const authStore = useAuthStore();
+const { t } = useI18n();
 const isAdmin = computed(() => authStore.userRole === 'admin');
 
 const now = new Date();
@@ -66,6 +68,7 @@ const periodKey = ref(defaultMonthKey);
 
 const budgets = ref<BudgetItem[]>([]);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const submitting = ref(false);
 
 const departments = ['Engineering', 'HR', 'Finance', 'IT', 'Marketing', 'Sales', 'Operations'];
@@ -101,6 +104,7 @@ const rolloverForm = ref({
 
 const showLedgerModal = ref(false);
 const ledgerLoading = ref(false);
+const ledgerError = ref<string | null>(null);
 const ledgerBudget = ref<BudgetItem | null>(null);
 const ledgerReservations = ref<ReservationRecord[]>([]);
 const ledgerTransfers = ref<TransferRecord[]>([]);
@@ -116,6 +120,7 @@ watch(periodType, (nextType) => {
 
 const fetchBudgets = async () => {
     loading.value = true;
+    loadError.value = null;
     try {
         const res = await api.get('/budgets', {
             params: {
@@ -124,8 +129,8 @@ const fetchBudgets = async () => {
             },
         });
         budgets.value = Array.isArray(res.data) ? res.data : (res.data.data || []);
-    } catch {
-        toast.error('Failed to load budgets.');
+    } catch (error) {
+        loadError.value = extractApiError(error, t('budgets.loadError'));
     } finally {
         loading.value = false;
     }
@@ -170,11 +175,7 @@ const saveBudget = async () => {
         showBudgetModal.value = false;
         await fetchBudgets();
     } catch (error: unknown) {
-        if (axios.isAxiosError(error)) {
-            toast.error(error.response?.data?.message || 'Failed to save budget.');
-        } else {
-            toast.error('Failed to save budget.');
-        }
+        toast.error(extractApiError(error, 'Failed to save budget.'));
     } finally {
         submitting.value = false;
     }
@@ -189,11 +190,7 @@ const submitReallocate = async () => {
         reallocateForm.value = { from_budget_id: '', to_budget_id: '', amount_usd: 500, reason: '' };
         await fetchBudgets();
     } catch (error: unknown) {
-        if (axios.isAxiosError(error)) {
-            toast.error(error.response?.data?.message || 'Reallocation failed.');
-        } else {
-            toast.error('Reallocation failed.');
-        }
+        toast.error(extractApiError(error, 'Reallocation failed.'));
     } finally {
         submitting.value = false;
     }
@@ -211,29 +208,30 @@ const submitRollover = async () => {
         suppressPeriodWatch = false;
         await fetchBudgets();
     } catch (error: unknown) {
-        if (axios.isAxiosError(error)) {
-            toast.error(error.response?.data?.message || 'Rollover failed.');
-        } else {
-            toast.error('Rollover failed.');
-        }
+        toast.error(extractApiError(error, 'Rollover failed.'));
     } finally {
         submitting.value = false;
+    }
+};
+
+const loadLedger = async (budget: BudgetItem) => {
+    ledgerLoading.value = true;
+    ledgerError.value = null;
+    try {
+        const res = await api.get(`/budgets/${budget.id}/ledger`);
+        ledgerReservations.value = res.data.reservations || [];
+        ledgerTransfers.value = res.data.transfers || [];
+    } catch (error) {
+        ledgerError.value = extractApiError(error, 'Failed to load budget ledger.');
+    } finally {
+        ledgerLoading.value = false;
     }
 };
 
 const openLedger = async (budget: BudgetItem) => {
     ledgerBudget.value = budget;
     showLedgerModal.value = true;
-    ledgerLoading.value = true;
-    try {
-        const res = await api.get(`/budgets/${budget.id}/ledger`);
-        ledgerReservations.value = res.data.reservations || [];
-        ledgerTransfers.value = res.data.transfers || [];
-    } catch {
-        toast.error('Failed to load budget ledger.');
-    } finally {
-        ledgerLoading.value = false;
-    }
+    await loadLedger(budget);
 };
 
 const pct = (part: number, total: number) => (total > 0 ? Math.min(100, Math.round((part / total) * 100)) : 0);
@@ -253,18 +251,18 @@ export default {
     <MainLayout>
         <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-3">
             <div>
-                <h3 class="fw-bold text-dark mb-1">Budget Control Center</h3>
-                <p class="text-muted mb-0">Track commitments, actual spend, soft/hard thresholds, rollovers, and reallocations.</p>
+                <h3 class="fw-bold text-dark mb-1">{{ t('budgets.title') }}</h3>
+                <p class="text-muted mb-0">{{ t('budgets.subtitle') }}</p>
             </div>
             <div class="d-flex gap-2 flex-wrap">
                 <button v-if="isAdmin" @click="showRolloverModal = true" class="btn btn-outline-secondary fw-bold">
-                    <i class="fa-solid fa-forward me-1"></i>Rollover Period
+                    <i class="fa-solid fa-forward me-1"></i>{{ t('budgets.rolloverPeriod') }}
                 </button>
                 <button v-if="isAdmin" @click="showReallocateModal = true" class="btn btn-outline-dark fw-bold" :disabled="budgets.length < 2">
-                    <i class="fa-solid fa-right-left me-1"></i>Reallocate
+                    <i class="fa-solid fa-right-left me-1"></i>{{ t('budgets.reallocate') }}
                 </button>
                 <button v-if="isAdmin" @click="openCreateBudget()" class="btn btn-dark shadow-sm px-4 fw-bold">
-                    <i class="fa-solid fa-plus me-2"></i>Set Budget
+                    <i class="fa-solid fa-plus me-2"></i>{{ t('budgets.setBudget') }}
                 </button>
             </div>
         </div>
@@ -272,7 +270,7 @@ export default {
         <div class="card border-0 shadow-sm rounded-3 mb-4">
             <div class="card-body py-3 px-4 d-flex flex-wrap align-items-center gap-3">
                 <div>
-                    <label class="form-label small fw-bold text-secondary mb-1">Period Type</label>
+                    <label class="form-label small fw-bold text-secondary mb-1">{{ t('budgets.periodType') }}</label>
                     <select v-model="periodType" class="form-select form-select-sm">
                         <option value="monthly">Monthly</option>
                         <option value="quarterly">Quarterly</option>
@@ -280,84 +278,84 @@ export default {
                     </select>
                 </div>
                 <div>
-                    <label class="form-label small fw-bold text-secondary mb-1">Period Key</label>
+                    <label class="form-label small fw-bold text-secondary mb-1">{{ t('budgets.periodKey') }}</label>
                     <div class="input-group input-group-sm">
                         <input v-model="periodKey" type="text" class="form-control" placeholder="e.g. 2026-12">
-                        <button @click="fetchBudgets" class="btn btn-outline-primary" type="button">Apply</button>
+                        <button @click="fetchBudgets" class="btn btn-outline-primary" type="button">{{ t('budgets.apply') }}</button>
                     </div>
                 </div>
             </div>
         </div>
 
-        <div v-if="loading" class="text-center py-5">
-            <div class="spinner-border text-secondary" role="status"></div>
-        </div>
-
-        <div v-else class="card border-0 shadow-sm rounded-3">
-            <div class="table-responsive">
-                <table class="table table-hover align-middle mb-0">
-                    <thead class="bg-light">
-                        <tr>
-                            <th class="ps-4 text-uppercase small fw-bold text-secondary py-3">Department / Category</th>
-                            <th class="text-uppercase small fw-bold text-secondary py-3 text-end">Effective Limit</th>
-                            <th class="text-uppercase small fw-bold text-secondary py-3 text-end">Committed</th>
-                            <th class="text-uppercase small fw-bold text-secondary py-3 text-end">Actual Spent</th>
-                            <th class="text-uppercase small fw-bold text-secondary py-3 text-end">Remaining</th>
-                            <th class="text-uppercase small fw-bold text-secondary py-3" style="min-width: 220px;">Utilization & Policy</th>
-                            <th class="text-uppercase small fw-bold text-secondary py-3 pe-4 text-end">Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr v-for="b in budgets" :key="b.id">
-                            <td class="ps-4">
-                                <div class="fw-bold text-dark">{{ b.department }}</div>
-                                <div class="small text-muted">
-                                    {{ b.category || 'All Categories' }} • {{ b.period_key || 'Recurring Monthly' }}
-                                </div>
-                            </td>
-                            <td class="text-end">
-                                <div class="fw-bold text-dark">${{ b.effective_limit.toLocaleString() }}</div>
-                                <div v-if="b.rollover_amount || b.reallocated_in || b.reallocated_out" class="text-muted" style="font-size: 0.72rem;">
-                                    Base ${{ b.allocated_amount.toLocaleString() }}
-                                    <span v-if="b.rollover_amount"> + Roll ${{ b.rollover_amount.toLocaleString() }}</span>
-                                    <span v-if="b.reallocated_in"> + In ${{ b.reallocated_in.toLocaleString() }}</span>
-                                    <span v-if="b.reallocated_out"> - Out ${{ b.reallocated_out.toLocaleString() }}</span>
-                                </div>
-                            </td>
-                            <td class="text-end text-warning fw-bold">${{ b.committed.toLocaleString() }}</td>
-                            <td class="text-end text-primary fw-bold">${{ b.spent.toLocaleString() }}</td>
-                            <td class="text-end fw-bold" :class="b.remaining <= 0 ? 'text-danger' : 'text-success'">
-                                ${{ b.remaining.toLocaleString() }}
-                            </td>
-                            <td>
-                                <div class="d-flex justify-content-between small mb-1">
-                                    <span class="fw-bold">{{ b.utilization_pct }}%</span>
-                                    <span class="badge" :class="b.enforcement_mode === 'hard_block' ? 'bg-danger bg-opacity-10 text-danger' : 'bg-warning bg-opacity-10 text-dark'">
-                                        Warn {{ b.soft_threshold_pct }}% / {{ b.enforcement_mode === 'hard_block' ? `Block ${b.hard_threshold_pct}%` : 'Warn Only' }}
-                                    </span>
-                                </div>
-                                <div class="progress" style="height: 8px;">
-                                    <div class="progress-bar bg-primary" :style="`width: ${pct(b.spent, b.effective_limit)}%`" title="Actual Spent"></div>
-                                    <div class="progress-bar bg-warning" :style="`width: ${pct(b.committed, b.effective_limit)}%`" title="Committed"></div>
-                                </div>
-                            </td>
-                            <td class="pe-4 text-end">
-                                <button @click="openLedger(b)" class="btn btn-sm btn-outline-secondary me-1" title="View Ledger">
-                                    <i class="fa-solid fa-book"></i>
-                                </button>
-                                <button v-if="isAdmin" @click="openCreateBudget(b)" class="btn btn-sm btn-outline-dark" title="Edit Budget">
-                                    <i class="fa-solid fa-pen"></i>
-                                </button>
-                            </td>
-                        </tr>
-                        <tr v-if="budgets.length === 0">
-                            <td colspan="7" class="text-center py-5 text-muted">
-                                No budgets configured for {{ periodKey }}. Click "Set Budget" to create one.
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
+        <div class="card border-0 shadow-sm rounded-3">
+            <AsyncState
+                :loading="loading"
+                :error="loadError"
+                :empty="!loading && !loadError && budgets.length === 0"
+                :empty-message="t('budgets.empty', { period: periodKey })"
+                empty-icon="fa-solid fa-wallet"
+                @retry="fetchBudgets"
+            >
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead class="bg-light">
+                            <tr>
+                                <th class="ps-4 text-uppercase small fw-bold text-secondary py-3">Department / Category</th>
+                                <th class="text-uppercase small fw-bold text-secondary py-3 text-end">Effective Limit</th>
+                                <th class="text-uppercase small fw-bold text-secondary py-3 text-end">Committed</th>
+                                <th class="text-uppercase small fw-bold text-secondary py-3 text-end">Actual Spent</th>
+                                <th class="text-uppercase small fw-bold text-secondary py-3 text-end">Remaining</th>
+                                <th class="text-uppercase small fw-bold text-secondary py-3" style="min-width: 220px;">Utilization & Policy</th>
+                                <th class="text-uppercase small fw-bold text-secondary py-3 pe-4 text-end">{{ t('po.actions') }}</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="b in budgets" :key="b.id">
+                                <td class="ps-4">
+                                    <div class="fw-bold text-dark">{{ b.department }}</div>
+                                    <div class="small text-muted">
+                                        {{ b.category || 'All Categories' }} • {{ b.period_key || 'Recurring Monthly' }}
+                                    </div>
+                                </td>
+                                <td class="text-end">
+                                    <div class="fw-bold text-dark">{{ formatMoney(b.effective_limit, 'USD') }}</div>
+                                    <div v-if="b.rollover_amount || b.reallocated_in || b.reallocated_out" class="text-muted" style="font-size: 0.72rem;">
+                                        Base {{ formatMoney(b.allocated_amount, 'USD') }}
+                                        <span v-if="b.rollover_amount"> + Roll {{ formatMoney(b.rollover_amount, 'USD') }}</span>
+                                        <span v-if="b.reallocated_in"> + In {{ formatMoney(b.reallocated_in, 'USD') }}</span>
+                                        <span v-if="b.reallocated_out"> - Out {{ formatMoney(b.reallocated_out, 'USD') }}</span>
+                                    </div>
+                                </td>
+                                <td class="text-end text-warning fw-bold">{{ formatMoney(b.committed, 'USD') }}</td>
+                                <td class="text-end text-primary fw-bold">{{ formatMoney(b.spent, 'USD') }}</td>
+                                <td class="text-end fw-bold" :class="b.remaining <= 0 ? 'text-danger' : 'text-success'">
+                                    {{ formatMoney(b.remaining, 'USD') }}
+                                </td>
+                                <td>
+                                    <div class="d-flex justify-content-between small mb-1">
+                                        <span class="fw-bold">{{ b.utilization_pct }}%</span>
+                                        <span class="badge" :class="b.enforcement_mode === 'hard_block' ? 'bg-danger bg-opacity-10 text-danger' : 'bg-warning bg-opacity-10 text-dark'">
+                                            Warn {{ b.soft_threshold_pct }}% / {{ b.enforcement_mode === 'hard_block' ? `Block ${b.hard_threshold_pct}%` : 'Warn Only' }}
+                                        </span>
+                                    </div>
+                                    <div class="progress" style="height: 8px;">
+                                        <div class="progress-bar bg-primary" :style="`width: ${pct(b.spent, b.effective_limit)}%`" title="Actual Spent"></div>
+                                        <div class="progress-bar bg-warning" :style="`width: ${pct(b.committed, b.effective_limit)}%`" title="Committed"></div>
+                                    </div>
+                                </td>
+                                <td class="pe-4 text-end">
+                                    <button @click="openLedger(b)" class="btn btn-sm btn-outline-secondary me-1" title="View Ledger">
+                                        <i class="fa-solid fa-book"></i>
+                                    </button>
+                                    <button v-if="isAdmin" @click="openCreateBudget(b)" class="btn btn-sm btn-outline-dark" title="Edit Budget">
+                                        <i class="fa-solid fa-pen"></i>
+                                    </button>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </AsyncState>
         </div>
 
         <!-- Set Budget Modal -->
@@ -506,6 +504,9 @@ export default {
                                 <input v-model="rolloverForm.to_period_key" type="text" class="form-control" placeholder="2027-01">
                             </div>
                         </div>
+                        <div v-if="rolloverForm.from_period_key && rolloverForm.to_period_key && rolloverForm.from_period_key === rolloverForm.to_period_key" class="form-text text-danger mb-2">
+                            Source and destination periods must be different.
+                        </div>
                         <div>
                             <label class="form-label small fw-bold text-secondary">Max Rollover Cap (% of allocated)</label>
                             <input v-model.number="rolloverForm.cap_pct" type="number" min="0" max="100" class="form-control">
@@ -513,7 +514,7 @@ export default {
                     </div>
                     <div class="modal-footer">
                         <button type="button" class="btn btn-light" @click="showRolloverModal = false">Cancel</button>
-                        <button type="button" class="btn btn-dark fw-bold px-4" @click="submitRollover" :disabled="submitting || !rolloverForm.to_period_key">
+                        <button type="button" class="btn btn-dark fw-bold px-4" @click="submitRollover" :disabled="submitting || !rolloverForm.to_period_key || rolloverForm.from_period_key === rolloverForm.to_period_key">
                             Execute Rollover
                         </button>
                     </div>
@@ -531,8 +532,7 @@ export default {
                         <button type="button" class="btn-close btn-close-white" @click="showLedgerModal = false"></button>
                     </div>
                     <div class="modal-body p-4">
-                        <div v-if="ledgerLoading" class="text-center py-4"><div class="spinner-border text-primary"></div></div>
-                        <div v-else>
+                        <AsyncState :loading="ledgerLoading" :error="ledgerError" compact @retry="ledgerBudget && loadLedger(ledgerBudget)">
                             <h6 class="fw-bold text-uppercase small text-muted mb-2">Reservations & Commitments</h6>
                             <div class="table-responsive mb-4">
                                 <table class="table table-sm mb-0">
@@ -553,17 +553,17 @@ export default {
                                 <table class="table table-sm mb-0">
                                     <thead class="bg-light"><tr><th>Type</th><th>From → To</th><th class="text-end">Amount</th><th>Reason</th></tr></thead>
                                     <tbody>
-                                        <tr v-for="t in ledgerTransfers" :key="t.id || t._id">
-                                            <td><span class="badge bg-info text-dark text-uppercase">{{ t.type }}</span></td>
-                                            <td class="small">{{ t.from_department }} → {{ t.to_department }}</td>
-                                            <td class="text-end fw-bold">${{ Number(t.amount_usd).toLocaleString() }}</td>
-                                            <td class="small text-muted">{{ t.reason }}</td>
+                                        <tr v-for="tr in ledgerTransfers" :key="tr.id || tr._id">
+                                            <td><span class="badge bg-info text-dark text-uppercase">{{ tr.type }}</span></td>
+                                            <td class="small">{{ tr.from_department }} → {{ tr.to_department }}</td>
+                                            <td class="text-end fw-bold">${{ Number(tr.amount_usd).toLocaleString() }}</td>
+                                            <td class="small text-muted">{{ tr.reason }}</td>
                                         </tr>
                                         <tr v-if="ledgerTransfers.length === 0"><td colspan="4" class="text-muted text-center small py-3">No transfers recorded yet.</td></tr>
                                     </tbody>
                                 </table>
                             </div>
-                        </div>
+                        </AsyncState>
                     </div>
                 </div>
             </div>

@@ -86,6 +86,7 @@ class BudgetController extends Controller
         $budget = Budget::query()
             ->where('department', $lookup['department'])
             ->where('category', $lookup['category'])
+            ->where('period_type', $lookup['period_type'])
             ->where('period_key', $lookup['period_key'])
             ->first();
 

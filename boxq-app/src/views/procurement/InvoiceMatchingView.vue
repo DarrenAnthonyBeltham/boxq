@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import PaginationBar from '../../components/PaginationBar.vue';
 import { useAuthStore } from '../../stores/auth';
 import { useI18n } from '../../i18n';
@@ -54,8 +54,12 @@ interface InvoiceRecord {
 interface RequisitionOption {
     id: string;
     _id?: string;
+    status?: string;
+    has_tax?: boolean;
     department: string;
     vendor_account_name?: string;
+    vendor_bank_code?: string;
+    vendor_account_number?: string;
     total_price: number;
     currency: string;
     items?: { name: string; qty: number; price: number }[];
@@ -75,6 +79,7 @@ const canOverride = computed(() => ['admin', 'finance'].includes(authStore.userR
 
 const invoices = ref<InvoiceRecord[]>([]);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const matchFilter = ref('');
 const pagination = ref({ current_page: 1, last_page: 1, total: 0 });
 
@@ -86,23 +91,30 @@ const processing = ref(false);
 
 const showCreateModal = ref(false);
 const requisitions = ref<RequisitionOption[]>([]);
+const selectedReqHasTax = ref(false);
+const invoiceFile = ref<File | null>(null);
 const defaultCreateForm = () => ({
     requisition_id: '',
     invoice_number: '',
     issue_date: new Date().toISOString().slice(0, 10),
     due_date: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
     total_amount: 0,
+    vendor_bank_code: '',
+    vendor_account_number: '',
+    vendor_account_name: '',
     items: [] as { po_line_id: string; name: string; qty: number; unit_price: number }[],
 });
 const createForm = ref(defaultCreateForm());
 
 const recalculateInvoiceTotal = () => {
-    const sum = createForm.value.items.reduce((acc, item) => acc + ((Number(item.qty) || 0) * (Number(item.unit_price) || 0)), 0);
-    createForm.value.total_amount = Math.round(sum * 100) / 100;
+    const subtotal = createForm.value.items.reduce((acc, item) => acc + ((Number(item.qty) || 0) * (Number(item.unit_price) || 0)), 0);
+    const total = selectedReqHasTax.value ? subtotal * 1.11 : subtotal;
+    createForm.value.total_amount = Math.round(total * 100) / 100;
 };
 
 const fetchInvoices = async (page = 1) => {
     loading.value = true;
+    loadError.value = null;
     try {
         const res = await api.get('/invoices', {
             params: { page, match_status: matchFilter.value || undefined },
@@ -114,8 +126,8 @@ const fetchInvoices = async (page = 1) => {
             last_page: meta.last_page ?? 1,
             total: meta.total ?? invoices.value.length,
         };
-    } catch {
-        toast.error('Failed to load invoices.');
+    } catch (e: unknown) {
+        loadError.value = extractApiError(e, 'Failed to load invoices.');
     } finally {
         loading.value = false;
     }
@@ -123,26 +135,39 @@ const fetchInvoices = async (page = 1) => {
 
 const openCreateModal = async () => {
     createForm.value = defaultCreateForm();
+    selectedReqHasTax.value = false;
+    invoiceFile.value = null;
     showCreateModal.value = true;
     try {
-        const res = await api.get('/requisitions', { params: { per_page: 50 } });
+        const res = await api.get('/requisitions', { params: { per_page: 100 } });
         const list: RequisitionOption[] = res.data.data || [];
-        requisitions.value = list;
-    } catch {
-        toast.error('Failed to load requisitions.');
+        requisitions.value = list.filter(r =>
+            !r.status || ['PO Created', 'Received', 'Partially Paid', 'Payment Failed'].includes(r.status)
+        );
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to load requisitions.'));
     }
 };
 
 const onSelectRequisition = () => {
     const req = requisitions.value.find(r => (r.id || r._id) === createForm.value.requisition_id);
     if (!req) return;
+    selectedReqHasTax.value = Boolean(req.has_tax);
     createForm.value.total_amount = req.total_price;
+    createForm.value.vendor_bank_code = req.vendor_bank_code || '';
+    createForm.value.vendor_account_number = req.vendor_account_number || '';
+    createForm.value.vendor_account_name = req.vendor_account_name || '';
     createForm.value.items = (req.items || []).map((item, idx) => ({
         po_line_id: `line_${idx}`,
         name: item.name,
         qty: item.qty,
         unit_price: item.price,
     }));
+};
+
+const onInvoiceFileChange = (event: Event) => {
+    const input = event.target as HTMLInputElement;
+    invoiceFile.value = input.files && input.files.length > 0 ? (input.files[0] ?? null) : null;
 };
 
 const submitInvoice = async () => {
@@ -152,13 +177,40 @@ const submitInvoice = async () => {
     }
     processing.value = true;
     try {
-        await api.post('/invoices', createForm.value);
+        if (invoiceFile.value) {
+            const fd = new FormData();
+            fd.append('requisition_id', createForm.value.requisition_id);
+            fd.append('invoice_number', createForm.value.invoice_number);
+            if (createForm.value.issue_date) fd.append('issue_date', createForm.value.issue_date);
+            if (createForm.value.due_date) fd.append('due_date', createForm.value.due_date);
+            fd.append('total_amount', String(createForm.value.total_amount));
+            if (createForm.value.vendor_bank_code) fd.append('vendor_bank_code', createForm.value.vendor_bank_code);
+            if (createForm.value.vendor_account_number) fd.append('vendor_account_number', createForm.value.vendor_account_number);
+            if (createForm.value.vendor_account_name) fd.append('vendor_account_name', createForm.value.vendor_account_name);
+            createForm.value.items.forEach((item, idx) => {
+                fd.append(`items[${idx}][po_line_id]`, item.po_line_id);
+                fd.append(`items[${idx}][name]`, item.name);
+                fd.append(`items[${idx}][qty]`, String(item.qty));
+                fd.append(`items[${idx}][unit_price]`, String(item.unit_price));
+            });
+            fd.append('invoice', invoiceFile.value);
+            await api.post('/invoices', fd, { headers: { 'Content-Type': 'multipart/form-data' } });
+        } else {
+            const payload = {
+                ...createForm.value,
+                vendor_bank_code: createForm.value.vendor_bank_code || undefined,
+                vendor_account_number: createForm.value.vendor_account_number || undefined,
+                vendor_account_name: createForm.value.vendor_account_name || undefined,
+            };
+            await api.post('/invoices', payload);
+        }
         toast.success('Invoice recorded and 3-way matched.');
         showCreateModal.value = false;
         createForm.value = defaultCreateForm();
+        invoiceFile.value = null;
         await fetchInvoices(1);
     } catch (e: unknown) {
-        toast.error(axios.isAxiosError(e) ? (e.response?.data?.message || 'Failed to record invoice.') : 'Failed to record invoice.');
+        toast.error(extractApiError(e, 'Failed to record invoice.'));
     } finally {
         processing.value = false;
     }
@@ -172,8 +224,8 @@ const rematchInvoice = async (inv: InvoiceRecord) => {
         selectedInvoice.value = res.data;
         aiExplanation.value = null;
         await fetchInvoices(pagination.value.current_page);
-    } catch {
-        toast.error('Failed to re-match invoice.');
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to re-match invoice.'));
     } finally {
         processing.value = false;
     }
@@ -189,8 +241,8 @@ const fetchAiExplanation = async (inv: InvoiceRecord) => {
     try {
         const res = await api.get(`/ai/invoices/${inv.id}/explain-match`);
         aiExplanation.value = res.data;
-    } catch {
-        toast.error('Failed to generate AI match explanation.');
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to generate AI match explanation.'));
     } finally {
         aiExplainLoading.value = false;
     }
@@ -208,7 +260,7 @@ const submitOverride = async () => {
         overrideReason.value = '';
         await fetchInvoices(pagination.value.current_page);
     } catch (e: unknown) {
-        toast.error(axios.isAxiosError(e) ? (e.response?.data?.message || 'Override failed.') : 'Override failed.');
+        toast.error(extractApiError(e, 'Override failed.'));
     } finally {
         processing.value = false;
     }
@@ -245,43 +297,46 @@ export default { name: 'InvoiceMatchingView' };
         </div>
 
         <div class="card border-0 shadow-sm rounded-3">
-            <div class="table-responsive">
-                <table class="table table-hover align-middle mb-0">
-                    <thead class="bg-light small text-uppercase text-muted">
-                        <tr>
-                            <th class="ps-4">Invoice #</th>
-                            <th>Vendor</th>
-                            <th>Due Date</th>
-                            <th class="text-end">Total</th>
-                            <th>3-Way Match</th>
-                            <th>Status</th>
-                            <th class="pe-4 text-end">Inspect</th>
-                        </tr>
-                    </thead>
-                    <tbody v-if="loading">
-                        <tr><td colspan="7" class="text-center py-5"><div class="spinner-border text-primary"></div></td></tr>
-                    </tbody>
-                    <tbody v-else-if="invoices.length === 0">
-                        <tr><td colspan="7" class="text-center py-5 text-muted">No invoices recorded yet.</td></tr>
-                    </tbody>
-                    <tbody v-else>
-                        <tr v-for="inv in invoices" :key="inv.id">
-                            <td class="ps-4 font-monospace fw-bold">{{ inv.invoice_number }}</td>
-                            <td>{{ inv.vendor_name || '—' }}</td>
-                            <td class="small text-muted">{{ inv.due_date || '—' }}</td>
-                            <td class="text-end fw-bold">{{ inv.currency === 'IDR' ? 'Rp' : '$' }}{{ Number(inv.total_amount).toLocaleString() }}</td>
-                            <td><span class="badge text-uppercase" :class="matchBadge(inv.match_status)">{{ inv.match_status.replace(/_/g, ' ') }}</span></td>
-                            <td><span class="badge bg-light text-dark border">{{ inv.status }}</span></td>
-                            <td class="pe-4 text-end">
-                                <button @click="openInvoiceMatch(inv)" class="btn btn-sm btn-outline-primary fw-bold">
-                                    View Match
-                                </button>
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-            <PaginationBar :current-page="pagination.current_page" :last-page="pagination.last_page" :total="pagination.total" @change="fetchInvoices" />
+            <AsyncState
+                :loading="loading"
+                :error="loadError"
+                :empty="invoices.length === 0"
+                empty-title="No invoices recorded yet"
+                empty-icon="fa-file-invoice-dollar"
+                @retry="fetchInvoices(pagination.current_page)"
+            >
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead class="bg-light small text-uppercase text-muted">
+                            <tr>
+                                <th class="ps-4">Invoice #</th>
+                                <th>Vendor</th>
+                                <th>Due Date</th>
+                                <th class="text-end">Total</th>
+                                <th>3-Way Match</th>
+                                <th>Status</th>
+                                <th class="pe-4 text-end">Inspect</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="inv in invoices" :key="inv.id">
+                                <td class="ps-4 font-monospace fw-bold">{{ inv.invoice_number }}</td>
+                                <td>{{ inv.vendor_name || '—' }}</td>
+                                <td class="small text-muted">{{ inv.due_date || '—' }}</td>
+                                <td class="text-end fw-bold">{{ formatMoney(inv.total_amount, inv.currency) }}</td>
+                                <td><span class="badge text-uppercase" :class="matchBadge(inv.match_status)">{{ inv.match_status.replace(/_/g, ' ') }}</span></td>
+                                <td><span class="badge bg-light text-dark border">{{ inv.status }}</span></td>
+                                <td class="pe-4 text-end">
+                                    <button @click="openInvoiceMatch(inv)" class="btn btn-sm btn-outline-primary fw-bold">
+                                        View Match
+                                    </button>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <PaginationBar :current-page="pagination.current_page" :last-page="pagination.last_page" :total="pagination.total" @change="fetchInvoices" />
+            </AsyncState>
         </div>
 
         <!-- 3-Way Match Detail Modal -->
@@ -423,8 +478,26 @@ export default { name: 'InvoiceMatchingView' };
                                 <input v-model="createForm.due_date" type="date" class="form-control form-control-sm">
                             </div>
                             <div class="col-md-4">
-                                <label class="form-label small fw-bold text-secondary">Invoice Total</label>
+                                <label class="form-label small fw-bold text-secondary">
+                                    Invoice Total <span v-if="selectedReqHasTax" class="badge bg-light text-dark border ms-1">incl. 11% VAT</span>
+                                </label>
                                 <input v-model.number="createForm.total_amount" type="number" step="0.01" min="0" class="form-control form-control-sm">
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label small fw-bold text-secondary">Vendor Bank Code (Optional)</label>
+                                <input v-model="createForm.vendor_bank_code" type="text" class="form-control form-control-sm" placeholder="e.g. BCA">
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label small fw-bold text-secondary">Vendor Account #</label>
+                                <input v-model="createForm.vendor_account_number" type="text" class="form-control form-control-sm" placeholder="Account number">
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label small fw-bold text-secondary">Vendor Account Name</label>
+                                <input v-model="createForm.vendor_account_name" type="text" class="form-control form-control-sm" placeholder="Beneficiary name">
+                            </div>
+                            <div class="col-12">
+                                <label class="form-label small fw-bold text-secondary">Invoice Document (PDF/JPG/PNG, Optional)</label>
+                                <input type="file" accept=".pdf,.jpg,.jpeg,.png" class="form-control form-control-sm" @change="onInvoiceFileChange">
                             </div>
                         </div>
 

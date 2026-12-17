@@ -7,6 +7,7 @@ use App\Models\Invoice;
 use App\Models\PurchaseOrder;
 use App\Models\Requisition;
 use App\Models\User;
+use App\Models\Vendor;
 use Carbon\Carbon;
 use DomainException;
 use Illuminate\Http\UploadedFile;
@@ -98,8 +99,26 @@ class InvoiceService
         array $data,
         ?UploadedFile $file = null
     ): Invoice {
-        $po = PurchaseOrder::query()->where('requisition_id', (string) $requisition->getKey())->first();
+        if (! in_array($requisition->status, [
+            Requisition::STATUS_PO_CREATED,
+            Requisition::STATUS_RECEIVED,
+            Requisition::STATUS_PARTIALLY_PAID,
+            Requisition::STATUS_PAYMENT_FAILED,
+            Requisition::STATUS_PROCESSING_PAYMENT,
+        ], true)) {
+            throw new DomainException('Invoices can only be recorded for active purchase orders before final payment.');
+        }
+
+        $po = PurchaseOrder::query()
+            ->where('requisition_id', (string) $requisition->getKey())
+            ->where('status', '!=', PurchaseOrder::STATUS_CANCELLED)
+            ->orderBy('created_at', 'desc')
+            ->first();
         $vendorId = $po?->vendor_id ? (string) $po->vendor_id : null;
+
+        if ($actor->isVendor()) {
+            $this->guardVendorBankChange($requisition, $vendorId, $data);
+        }
 
         $filePath = null;
         $fileHash = null;
@@ -134,6 +153,7 @@ class InvoiceService
         $duplicates = $this->detectDuplicates($vendorId, $invoiceNumber, $fileHash, $totalAmount, $issueDate);
 
         $grnMap = $this->grnService->acceptedQuantitiesMap($requisition, $po);
+        $priorInvoicedMap = $this->priorInvoicedQuantitiesMap($requisition, $po);
         $poTotal = $po ? (float) $po->total_amount : (float) $requisition->total_price;
         $amountTolerance = $requisition->currency === 'IDR'
             ? (float) config('boxq.matching.amount_tolerance_usd', 5.0) * max((float) $requisition->exchange_rate, 1)
@@ -150,7 +170,8 @@ class InvoiceService
                 'qty_tolerance_pct' => (float) config('boxq.matching.qty_tolerance_pct', 0.0),
                 'amount_tolerance' => $amountTolerance,
             ],
-            $duplicates
+            $duplicates,
+            $priorInvoicedMap
         );
 
         $matchStatus = (string) $report['match_status'];
@@ -203,13 +224,22 @@ class InvoiceService
 
     public function rematch(Invoice $invoice): Invoice
     {
+        if (in_array($invoice->status, [Invoice::STATUS_PAID, Invoice::STATUS_PARTIALLY_PAID], true)) {
+            throw new DomainException('Paid or partially paid invoices cannot be re-matched.');
+        }
+
         $requisition = Requisition::query()->findOrFail($invoice->requisition_id);
         $po = $invoice->purchase_order_id
             ? PurchaseOrder::query()->find($invoice->purchase_order_id)
-            : PurchaseOrder::query()->where('requisition_id', (string) $requisition->getKey())->first();
+            : PurchaseOrder::query()
+                ->where('requisition_id', (string) $requisition->getKey())
+                ->where('status', '!=', PurchaseOrder::STATUS_CANCELLED)
+                ->orderBy('created_at', 'desc')
+                ->first();
 
         $poLines = $this->resolvePoLines($requisition, $po);
         $grnMap = $this->grnService->acceptedQuantitiesMap($requisition, $po);
+        $priorInvoicedMap = $this->priorInvoicedQuantitiesMap($requisition, $po, (string) $invoice->getKey());
         $duplicates = $this->detectDuplicates(
             $invoice->vendor_id ? (string) $invoice->vendor_id : null,
             $invoice->invoice_number,
@@ -235,14 +265,18 @@ class InvoiceService
                 'qty_tolerance_pct' => (float) config('boxq.matching.qty_tolerance_pct', 0.0),
                 'amount_tolerance' => $amountTolerance,
             ],
-            $duplicates
+            $duplicates,
+            $priorInvoicedMap
         );
 
         $invoice->match_status = (string) $report['match_status'];
         $invoice->match_report = $report;
-        if (in_array($invoice->match_status, [Invoice::MATCH_MATCHED, Invoice::MATCH_TOLERANCE], true)
-            && $invoice->status === Invoice::STATUS_SUBMITTED) {
-            $invoice->status = Invoice::STATUS_APPROVED_FOR_PAYMENT;
+        if (in_array($invoice->match_status, [Invoice::MATCH_MATCHED, Invoice::MATCH_TOLERANCE], true)) {
+            if ($invoice->status === Invoice::STATUS_SUBMITTED) {
+                $invoice->status = Invoice::STATUS_APPROVED_FOR_PAYMENT;
+            }
+        } elseif ($invoice->status === Invoice::STATUS_APPROVED_FOR_PAYMENT) {
+            $invoice->status = Invoice::STATUS_SUBMITTED;
         }
         $invoice->save();
 
@@ -280,6 +314,80 @@ class InvoiceService
     /**
      * @return array<int, array<string, mixed>>
      */
+    /**
+     * Sum quantities already invoiced on prior non-rejected invoices for the same requisition/PO.
+     *
+     * @return array<string, float>
+     */
+    private function priorInvoicedQuantitiesMap(Requisition $requisition, ?PurchaseOrder $po, ?string $excludeInvoiceId = null): array
+    {
+        $query = Invoice::query()
+            ->where('requisition_id', (string) $requisition->getKey())
+            ->where('status', '!=', Invoice::STATUS_DISPUTED);
+
+        if ($po) {
+            $query->where(function ($q) use ($po) {
+                $q->where('purchase_order_id', (string) $po->getKey())
+                    ->orWhereNull('purchase_order_id');
+            });
+        }
+        if ($excludeInvoiceId) {
+            $query->where('_id', '!=', $excludeInvoiceId);
+        }
+
+        $map = [];
+        foreach ($query->get() as $inv) {
+            foreach ((array) ($inv->items ?? []) as $item) {
+                $qty = (float) ($item['qty'] ?? 0);
+                if (! empty($item['po_line_id'])) {
+                    $lid = (string) $item['po_line_id'];
+                    $map[$lid] = ($map[$lid] ?? 0.0) + $qty;
+                }
+                $name = strtolower(trim((string) preg_replace('/\s+/', ' ', (string) ($item['name'] ?? ''))));
+                if ($name !== '') {
+                    $map[$name] = ($map[$name] ?? 0.0) + $qty;
+                }
+            }
+        }
+
+        return $map;
+    }
+
+    /**
+     * Prevent unapproved vendor payout bank hijack when verified bank accounts exist.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function guardVendorBankChange(Requisition $requisition, ?string $vendorId, array $data): void
+    {
+        $incomingBank = trim((string) ($data['vendor_bank_code'] ?? ''));
+        $incomingAcct = trim((string) ($data['vendor_account_number'] ?? ''));
+
+        if ($incomingBank === '' || $incomingAcct === '') {
+            return;
+        }
+
+        if ($vendorId && ($vendor = Vendor::query()->find($vendorId))) {
+            $registered = (array) ($vendor->bank_accounts ?? []);
+            if ($registered !== []) {
+                $matched = collect($registered)->contains(function ($acct) use ($incomingBank, $incomingAcct) {
+                    return strcasecmp((string) ($acct['bank_code'] ?? ''), $incomingBank) === 0
+                        && trim((string) ($acct['account_number'] ?? '')) === $incomingAcct;
+                });
+
+                if (! $matched) {
+                    throw new DomainException('Bank account does not match your verified vendor bank accounts on file. Contact Finance to update payout details.');
+                }
+            }
+        }
+
+        if ($requisition->status !== Requisition::STATUS_PAYMENT_FAILED
+            && ! empty($requisition->vendor_account_number)
+            && $requisition->vendor_account_number !== $incomingAcct) {
+            throw new DomainException('Payout bank details are already locked for this order. Contact Finance to modify them.');
+        }
+    }
+
     private function resolvePoLines(Requisition $requisition, ?PurchaseOrder $po): array
     {
         $source = is_array($po?->items) && $po->items !== []

@@ -4,7 +4,9 @@ namespace App\Support;
 
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 use MongoDB\BSON\UTCDateTime;
+use Throwable;
 
 class AnalyticsFilter
 {
@@ -38,12 +40,18 @@ class AnalyticsFilter
     public static function fromRequest(Request $request): self
     {
         $now = now();
-        $dateFrom = $request->filled('date_from')
-            ? Carbon::parse((string) $request->input('date_from'))->startOfDay()
-            : $now->copy()->startOfMonth();
-        $dateTo = $request->filled('date_to')
-            ? Carbon::parse((string) $request->input('date_to'))->endOfDay()
-            : $now->copy()->endOfDay();
+        try {
+            $dateFrom = $request->filled('date_from')
+                ? Carbon::parse((string) $request->input('date_from'))->startOfDay()
+                : $now->copy()->startOfMonth();
+            $dateTo = $request->filled('date_to')
+                ? Carbon::parse((string) $request->input('date_to'))->endOfDay()
+                : $now->copy()->endOfDay();
+        } catch (Throwable) {
+            throw ValidationException::withMessages([
+                'date_from' => ['Invalid date_from or date_to format. Expected YYYY-MM-DD.'],
+            ]);
+        }
 
         if ($dateTo->lt($dateFrom)) {
             [$dateFrom, $dateTo] = [$dateTo->copy()->startOfDay(), $dateFrom->copy()->endOfDay()];
@@ -83,7 +91,7 @@ class AnalyticsFilter
             self::BASIS_PAID => ['$ifNull' => ['$paid_at', ['$ifNull' => ['$approved_at', '$created_at']]]],
             self::BASIS_PO => ['$ifNull' => ['$po_issued_at', ['$ifNull' => ['$approved_at', '$created_at']]]],
             self::BASIS_APPROVED => ['$ifNull' => ['$approved_at', '$created_at']],
-            default => '$created_at',
+            default => ['$ifNull' => ['$created_at', '$updated_at']],
         };
     }
 

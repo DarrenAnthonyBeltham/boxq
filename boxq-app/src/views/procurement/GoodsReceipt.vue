@@ -2,12 +2,16 @@
 import { ref, onMounted, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
 import PaginationBar from '../../components/PaginationBar.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import { useI18n } from '../../i18n';
-import { formatShortId } from '../../utils/formatting';
+import {
+    formatShortId,
+    getFulfillmentStatusBadge,
+    getFulfillmentStatusIcon,
+} from '../../utils/formatting';
 
 interface Item {
     name: string;
@@ -18,12 +22,17 @@ interface Item {
 interface Requisition {
     _id: string;
     id: string;
+    po_number?: string | null;
     requester: string;
     department: string;
     items: Item[];
     total_price: number;
     currency: string;
     status: string;
+    fulfillment_status?: string | null;
+    shipping_carrier?: string | null;
+    tracking_number?: string | null;
+    expected_delivery_date?: string | null;
     created_at: string;
     vendor_account_name?: string;
 }
@@ -56,10 +65,11 @@ interface GrnHistoryItem {
 
 const router = useRouter();
 const toast = useToast();
-const { t } = useI18n();
+const { t, translateFulfillment } = useI18n();
 
 const receipts = ref<Requisition[]>([]);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const searchQuery = ref('');
 const pagination = ref({ current_page: 1, last_page: 1, total: 0 });
 let searchTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -67,6 +77,7 @@ let searchTimeout: ReturnType<typeof setTimeout> | null = null;
 // Line-level GRN Modal state
 const showGrnModal = ref(false);
 const grnLoading = ref(false);
+const grnError = ref<string | null>(null);
 const grnSubmitting = ref(false);
 const activeReq = ref<Requisition | null>(null);
 const activePoNumber = ref('');
@@ -78,6 +89,7 @@ const warehouseLocation = ref('');
 
 const fetchReceipts = async (page = 1) => {
     loading.value = true;
+    loadError.value = null;
     try {
         const response = await api.get('/grn', {
             params: { page, search: searchQuery.value || undefined },
@@ -89,24 +101,19 @@ const fetchReceipts = async (page = 1) => {
             last_page: meta.last_page ?? 1,
             total: meta.total ?? receipts.value.length,
         };
-    } catch {
-        toast.error('Failed to load incoming deliveries.');
+    } catch (error) {
+        loadError.value = extractApiError(error, t('grn.loadError'));
     } finally {
         loading.value = false;
     }
 };
 
-const openReceiveModal = async (req: Requisition) => {
-    activeReq.value = req;
-    showGrnModal.value = true;
+const loadReceiveModalDetails = async (req: Requisition) => {
     grnLoading.value = true;
-    deliveryNotes.value = '';
-    deliveryNoteNumber.value = '';
-    warehouseLocation.value = '';
-
+    grnError.value = null;
     try {
         const res = await api.get(`/grn/requisition/${req.id || req._id}`);
-        activePoNumber.value = res.data.po_number || formatId(req.id || req._id);
+        activePoNumber.value = res.data.po_number || req.po_number || formatId(req.id || req._id);
         grnHistory.value = res.data.receipts || [];
         grnLines.value = (res.data.lines || []).map((l: LineReceiptSummary) => ({
             ...l,
@@ -115,16 +122,36 @@ const openReceiveModal = async (req: Requisition) => {
             input_damaged: 0,
             rejection_reason: '',
         }));
-    } catch {
-        toast.error('Failed to load PO line receipt details.');
-        showGrnModal.value = false;
+    } catch (error) {
+        grnError.value = extractApiError(error, 'Failed to load PO line receipt details.');
     } finally {
         grnLoading.value = false;
     }
 };
 
+const openReceiveModal = async (req: Requisition) => {
+    activeReq.value = req;
+    showGrnModal.value = true;
+    deliveryNotes.value = '';
+    deliveryNoteNumber.value = '';
+    warehouseLocation.value = '';
+    await loadReceiveModalDetails(req);
+};
+
 const submitLineGrn = async () => {
     if (!activeReq.value) return;
+    const totalReceived = grnLines.value.reduce((acc, l) => acc + (Number(l.input_received) || 0), 0);
+    if (totalReceived <= 0) {
+        toast.warning('Enter a received quantity greater than 0 for at least one line.');
+        return;
+    }
+    const invalidLine = grnLines.value.find(
+        l => ((Number(l.input_rejected) || 0) + (Number(l.input_damaged) || 0)) > (Number(l.input_received) || 0)
+    );
+    if (invalidLine) {
+        toast.warning(`Rejected + damaged cannot exceed received quantity for "${invalidLine.name}".`);
+        return;
+    }
     grnSubmitting.value = true;
     try {
         await api.post('/grn', {
@@ -145,14 +172,16 @@ const submitLineGrn = async () => {
         showGrnModal.value = false;
         await fetchReceipts(pagination.value.current_page);
     } catch (error: unknown) {
-        if (axios.isAxiosError(error)) {
-            toast.error(error.response?.data?.message || 'Failed to record goods receipt.');
-        } else {
-            toast.error('Failed to record goods receipt.');
-        }
+        toast.error(extractApiError(error, 'Failed to record goods receipt.'));
     } finally {
         grnSubmitting.value = false;
     }
+};
+
+const effectiveFulfillment = (req: Requisition) => {
+    if (req.fulfillment_status) return req.fulfillment_status;
+    if (req.status === 'Received') return 'Delivered';
+    return req.status === 'PO Created' ? 'Pending' : 'Partially Delivered';
 };
 
 watch(searchQuery, () => {
@@ -183,59 +212,69 @@ export default { name: 'GoodsReceiptView' };
             <div class="card-header bg-white border-bottom p-3">
                 <div class="input-group" style="max-width: 400px;">
                     <span class="input-group-text bg-light border-end-0"><i class="fa-solid fa-magnifying-glass text-muted"></i></span>
-                    <input v-model="searchQuery" type="text" class="form-control border-start-0 bg-light" placeholder="Search POs, vendors, or items...">
+                    <input v-model="searchQuery" type="text" class="form-control border-start-0 bg-light" :placeholder="t('grn.searchPlaceholder')">
                 </div>
             </div>
 
-            <div class="table-responsive">
-                <table class="table table-hover align-middle mb-0">
-                    <thead class="bg-light text-muted small fw-bold text-uppercase">
-                        <tr>
-                            <th class="py-3 px-4 border-0">Order Ref</th>
-                            <th class="py-3 border-0">Vendor</th>
-                            <th class="py-3 border-0">Primary Item</th>
-                            <th class="py-3 border-0">Total Ordered</th>
-                            <th class="py-3 border-0">Status</th>
-                            <th class="py-3 border-0">Ordered On</th>
-                            <th class="py-3 px-4 border-0 text-end">Delivery Action</th>
-                        </tr>
-                    </thead>
-                    <tbody v-if="loading">
-                        <tr><td colspan="7" class="text-center py-5"><div class="spinner-border text-primary" role="status"></div></td></tr>
-                    </tbody>
-                    <tbody v-else-if="receipts.length === 0">
-                        <tr><td colspan="7" class="text-center py-5 text-muted">No pending deliveries found.</td></tr>
-                    </tbody>
-                    <tbody v-else>
-                        <tr v-for="req in receipts" :key="req._id || req.id" class="border-bottom">
-                            <td class="px-4 py-3"><span class="text-dark fw-bold font-monospace">{{ formatId(req._id || req.id) }}</span></td>
-                            <td class="py-3 fw-medium text-dark">{{ req.vendor_account_name || 'Pending Vendor Assign' }}</td>
-                            <td class="py-3 text-muted">{{ req.items?.[0]?.name || 'N/A' }} <span v-if="req.items && req.items.length > 1" class="small text-secondary">(+{{ req.items.length - 1 }} more)</span></td>
-                            <td class="py-3 fw-bold">{{ (req.items || []).reduce((sum, item) => sum + (item.qty || 0), 0) }} Units</td>
-                            <td class="py-3">
-                                <span v-if="req.status === 'PO Created'" class="badge bg-warning text-dark px-3 py-2 rounded-pill"><i class="fa-solid fa-truck-fast me-1"></i> In Transit</span>
-                                <span v-else class="badge bg-primary px-3 py-2 rounded-pill"><i class="fa-solid fa-box-open me-1"></i> Received / Partial</span>
-                            </td>
-                            <td class="py-3 text-muted small">{{ formatDate(req.created_at) }}</td>
-                            <td class="px-4 py-3 text-end text-nowrap">
-                                <div class="d-inline-flex justify-content-end gap-2">
-                                    <button @click="viewDetails(req._id || req.id)" class="btn btn-light border btn-sm px-3">Details</button>
-                                    <button @click="openReceiveModal(req)" class="btn btn-primary btn-sm px-3 fw-bold shadow-sm">
-                                        <i class="fa-solid fa-clipboard-check me-1"></i> Receive / Log GRN
-                                    </button>
-                                </div>
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
+            <AsyncState
+                :loading="loading"
+                :error="loadError"
+                :empty="!loading && !loadError && receipts.length === 0"
+                :empty-message="t('grn.empty')"
+                empty-icon="fa-solid fa-truck-ramp-box"
+                @retry="fetchReceipts(pagination.current_page)"
+            >
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead class="bg-light text-muted small fw-bold text-uppercase">
+                            <tr>
+                                <th class="py-3 px-4 border-0">{{ t('po.poNumber') }}</th>
+                                <th class="py-3 border-0">{{ t('po.vendor') }}</th>
+                                <th class="py-3 border-0">Primary Item</th>
+                                <th class="py-3 border-0">Total Ordered</th>
+                                <th class="py-3 border-0">{{ t('fulfillment.status') }}</th>
+                                <th class="py-3 border-0">Ordered On</th>
+                                <th class="py-3 px-4 border-0 text-end">{{ t('po.actions') }}</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="req in receipts" :key="req._id || req.id" class="border-bottom">
+                                <td class="px-4 py-3">
+                                    <span class="text-dark fw-bold font-monospace">{{ req.po_number || formatId(req._id || req.id) }}</span>
+                                </td>
+                                <td class="py-3 fw-medium text-dark">{{ req.vendor_account_name || 'Pending Vendor Assign' }}</td>
+                                <td class="py-3 text-muted">{{ req.items?.[0]?.name || 'N/A' }} <span v-if="req.items && req.items.length > 1" class="small text-secondary">(+{{ req.items.length - 1 }} more)</span></td>
+                                <td class="py-3 fw-bold">{{ (req.items || []).reduce((sum, item) => sum + (item.qty || 0), 0) }} Units</td>
+                                <td class="py-3">
+                                    <span class="badge px-3 py-2 rounded-pill" :class="getFulfillmentStatusBadge(effectiveFulfillment(req))">
+                                        <i class="fa-solid me-1" :class="getFulfillmentStatusIcon(effectiveFulfillment(req))"></i>
+                                        {{ translateFulfillment(effectiveFulfillment(req)) }}
+                                    </span>
+                                    <div v-if="req.tracking_number" class="small text-muted font-monospace mt-1">
+                                        {{ req.shipping_carrier ? `${req.shipping_carrier}: ` : '' }}{{ req.tracking_number }}
+                                    </div>
+                                </td>
+                                <td class="py-3 text-muted small">{{ formatDate(req.created_at) }}</td>
+                                <td class="px-4 py-3 text-end text-nowrap">
+                                    <div class="d-inline-flex justify-content-end gap-2">
+                                        <button @click="viewDetails(req._id || req.id)" class="btn btn-light border btn-sm px-3">{{ t('common.details') }}</button>
+                                        <button @click="openReceiveModal(req)" class="btn btn-primary btn-sm px-3 fw-bold shadow-sm">
+                                            <i class="fa-solid fa-clipboard-check me-1"></i> {{ t('grn.receiveBtn') }}
+                                        </button>
+                                    </div>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
 
-            <PaginationBar
-                :current-page="pagination.current_page"
-                :last-page="pagination.last_page"
-                :total="pagination.total"
-                @change="fetchReceipts"
-            />
+                <PaginationBar
+                    :current-page="pagination.current_page"
+                    :last-page="pagination.last_page"
+                    :total="pagination.total"
+                    @change="fetchReceipts"
+                />
+            </AsyncState>
         </div>
 
         <!-- Line-Level GRN Modal -->
@@ -244,12 +283,15 @@ export default { name: 'GoodsReceiptView' };
             <div class="modal-dialog modal-xl modal-dialog-scrollable">
                 <div class="modal-content border-0 shadow-lg rounded-4">
                     <div class="modal-header bg-dark text-white">
-                        <h5 class="modal-title fw-bold">Line-Level Goods Receipt — {{ activePoNumber }}</h5>
-                        <button type="button" class="btn-close btn-close-white" @click="showGrnModal = false"></button>
+                        <h5 class="modal-title fw-bold">{{ t('grn.title') }} — {{ activePoNumber }}</h5>
+                        <button type="button" class="btn-close btn-close-white" :aria-label="t('common.close')" @click="showGrnModal = false"></button>
                     </div>
                     <div class="modal-body p-4">
-                        <div v-if="grnLoading" class="text-center py-5"><div class="spinner-border text-primary"></div></div>
-                        <div v-else>
+                        <AsyncState
+                            :loading="grnLoading"
+                            :error="grnError"
+                            @retry="activeReq && loadReceiveModalDetails(activeReq)"
+                        >
                             <div class="row g-3 mb-4">
                                 <div class="col-md-4">
                                     <label class="form-label small fw-bold text-secondary">Delivery Note / Packing Slip #</label>
@@ -312,18 +354,18 @@ export default { name: 'GoodsReceiptView' };
                                     </div>
                                 </div>
                             </div>
-                        </div>
+                        </AsyncState>
                     </div>
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-light" @click="showGrnModal = false">Close</button>
+                        <button type="button" class="btn btn-light" @click="showGrnModal = false">{{ t('common.close') }}</button>
                         <button
                             type="button"
                             class="btn btn-primary fw-bold px-4"
-                            :disabled="grnSubmitting || grnLines.every(l => l.remaining_qty <= 0)"
+                            :disabled="grnSubmitting || grnLoading || !!grnError || grnLines.every(l => l.remaining_qty <= 0)"
                             @click="submitLineGrn"
                         >
                             <span v-if="grnSubmitting" class="spinner-border spinner-border-sm me-2"></span>
-                            Record Goods Receipt
+                            {{ t('grn.recordReceipt') }}
                         </button>
                     </div>
                 </div>

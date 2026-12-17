@@ -1,14 +1,21 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed } from 'vue';
+import { ref, onMounted, onUnmounted, computed, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import RequisitionComments from '../../components/RequisitionComments.vue';
 import { useI18n } from '../../i18n';
 import { confirmDialog } from '../../composables/useDialog';
-import { downloadBlob, formatShortId, getRequisitionStatusBadge } from '../../utils/formatting';
+import {
+    downloadBlob,
+    formatMoney,
+    formatShortId,
+    getFulfillmentStatusBadge,
+    getFulfillmentStatusIcon,
+    getRequisitionStatusBadge,
+} from '../../utils/formatting';
 
 interface RequisitionItem { name: string; price: number; qty: number; }
 interface CostCenter { department: string; percentage: number; }
@@ -20,7 +27,7 @@ interface AuditLog {
     created_at: string; 
     ip_address?: string;
 }
-interface Vendor { _id?: string; id?: string | number; name: string; email: string; address?: string; tax_id?: string; terms?: string; payment_terms?: string; }
+interface Vendor { _id?: string; id?: string | number; name: string; email: string; status?: string; address?: string; tax_id?: string; terms?: string; payment_terms?: string; }
 interface WorkflowDecision {
     user_id: string;
     user_name: string;
@@ -61,29 +68,50 @@ interface OcrExtractedLine {
     matched_po_line_name?: string | null;
     match_score?: number;
 }
+interface FulfillmentHistoryEntry {
+    status: string;
+    actor?: string;
+    carrier?: string | null;
+    tracking_number?: string | null;
+    expected_delivery_date?: string | null;
+    notes?: string | null;
+    timestamp?: string;
+}
 interface Requisition {
     id: number | string; _id?: string; user_id: string; requester: string; department: string; category?: string; justification: string;
     items: RequisitionItem[]; subtotal: number; has_tax: boolean; tax_amount: number; total_price: number;
     currency: string; exchange_rate: number; cost_centers: CostCenter[]; status: string; approval_stage?: string;
+    po_number?: string | null;
+    fulfillment_status?: string | null;
+    shipping_carrier?: string | null;
+    tracking_number?: string | null;
+    expected_delivery_date?: string | null;
+    shipped_at?: string | null;
+    delivered_at?: string | null;
+    fulfillment_notes?: string | null;
+    fulfillment_history?: FulfillmentHistoryEntry[];
     approval_workflow?: ApprovalWorkflow | null;
     reason?: string; attachment?: string; is_over_budget?: boolean; budget_status?: string; invoice_attachment?: string;
     invoice_amount?: number; vendor_bank_code?: string; vendor_account_number?: string; vendor_account_name?: string;
-    amount_paid?: number; paid_by?: string; paid_at?: string; reconciled_by?: string; reconciled_at?: string; created_at: string; vendor_email?: string;
-    can?: { approve?: boolean; reject?: boolean; recall?: boolean; cancel?: boolean; pay?: boolean; };
+    amount_paid?: number; remaining_idr?: number; paid_by?: string; paid_at?: string; reconciled_by?: string; reconciled_at?: string; created_at: string; vendor_email?: string;
+    can?: { approve?: boolean; reject?: boolean; recall?: boolean; cancel?: boolean; pay?: boolean; update?: boolean; };
 }
 
 const route = useRoute();
 const router = useRouter();
 const toast = useToast();
-const { t } = useI18n();
+const { t, translateStatus, translateFulfillment } = useI18n();
 const requisition = ref<Requisition | null>(null);
 const auditLogs = ref<AuditLog[]>([]);
 const vendors = ref<Vendor[]>([]);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const currentUser = ref({ id: '', _id: '', role: '', department: '' });
 
 const isProcessing = ref(false);
 const isRecalling = ref(false);
+const isCancelling = ref(false);
+const showFailedInvoiceEdit = ref(false);
 const isSendingPo = ref(false);
 const isDownloading = ref(false);
 const isDownloadingFile = ref(false);
@@ -134,18 +162,47 @@ const indonesianBanks = [
     { code: 'PERMATA', name: 'Bank Permata' }, { code: 'CIMB', name: 'CIMB Niaga' }
 ];
 
+const loadAll = async () => {
+    loading.value = true;
+    loadError.value = null;
+    await fetchRequisition();
+    if (requisition.value) {
+        await Promise.all([fetchAuditLogs(), fetchAiSummary()]);
+        if (['finance', 'admin'].includes(currentUser.value.role)) {
+            await fetchVendors();
+        }
+    }
+};
+
+const eligibleVendors = computed(() =>
+    vendors.value.filter(v => !v.status || !['blocked', 'suspended'].includes(v.status))
+);
+
+watch(() => route.params.id, async (nextId, prevId) => {
+    if (!nextId || nextId === prevId) return;
+    if (pollingInterval) { clearInterval(pollingInterval); pollingInterval = null; }
+    closeFilePreview();
+    auditLogPage.value = 1;
+    showRejectInput.value = false;
+    showFailedInvoiceEdit.value = false;
+    await loadAll();
+});
+
 onMounted(async () => {
     const userData = localStorage.getItem('user');
-    if (userData) currentUser.value = JSON.parse(userData);
-    await fetchRequisition();
-    await Promise.all([fetchAuditLogs(), fetchAiSummary()]);
-    if (['finance', 'admin'].includes(currentUser.value.role)) {
-        await fetchVendors();
+    if (userData) {
+        try {
+            currentUser.value = JSON.parse(userData);
+        } catch {
+            // ignore corrupted user payload
+        }
     }
+    await loadAll();
 });
 
 onUnmounted(() => {
     if (pollingInterval) clearInterval(pollingInterval);
+    closeFilePreview();
 });
 
 const fetchVendors = async () => {
@@ -159,10 +216,14 @@ const fetchRequisition = async () => {
     try {
         const response = await api.get(`/requisitions/${route.params.id}`);
         requisition.value = response.data.data || response.data;
-        const targetAmount = requisition.value?.currency === 'IDR' 
-            ? (requisition.value?.invoice_amount || requisition.value?.total_price || 0) 
+        loadError.value = null;
+        const fallbackTarget = requisition.value?.currency === 'IDR'
+            ? (requisition.value?.invoice_amount || requisition.value?.total_price || 0)
             : ((requisition.value?.invoice_amount || requisition.value?.total_price || 0) * (requisition.value?.exchange_rate || 1));
-        partialPaymentAmount.value = targetAmount - (requisition.value?.amount_paid || 0);
+        const remainingIdr = typeof requisition.value?.remaining_idr === 'number'
+            ? requisition.value.remaining_idr
+            : Math.max(0, fallbackTarget - (requisition.value?.amount_paid || 0));
+        partialPaymentAmount.value = Math.round(remainingIdr);
 
         if (requisition.value?.status === 'Processing Payment') {
             if (!pollingInterval) pollingInterval = setInterval(fetchRequisition, 3000);
@@ -170,8 +231,10 @@ const fetchRequisition = async () => {
             if (pollingInterval) { clearInterval(pollingInterval); pollingInterval = null; }
         }
     } catch (error) {
-        toast.error("Failed to load requisition details.");
-        if (!pollingInterval) router.push('/');
+        const message = extractApiError(error, t('req.loadError'));
+        if (!pollingInterval) {
+            loadError.value = message;
+        }
     } finally {
         loading.value = false;
     }
@@ -303,11 +366,7 @@ const emailPoToVendor = async () => {
         await fetchAuditLogs();
         auditLogPage.value = 1;
     } catch (error: unknown) {
-        if (axios.isAxiosError(error)) {
-            toast.error(error.response?.data?.message || "Failed to email vendor.");
-        } else {
-            toast.error("Failed to email vendor.");
-        }
+        toast.error(extractApiError(error, 'Failed to email vendor.'));
     } finally {
         isSendingPo.value = false;
     }
@@ -336,15 +395,46 @@ const canApprove = computed(() => {
 
 const canEditDraft = computed(() => {
     if (!requisition.value || requisition.value.status !== 'Draft') return false;
+    if (typeof requisition.value.can?.update === 'boolean') return requisition.value.can.update;
     const currentUserId = currentUser.value.id || currentUser.value._id;
-    return requisition.value.user_id === currentUserId;
+    return requisition.value.user_id === currentUserId || currentUser.value.role === 'admin';
 });
 
 const canRecall = computed(() => {
     if (!requisition.value || requisition.value.status !== 'Pending') return false;
+    if (typeof requisition.value.can?.recall === 'boolean') return requisition.value.can.recall;
     const currentUserId = currentUser.value.id || currentUser.value._id;
     return requisition.value.user_id === currentUserId;
 });
+
+const canCancel = computed(() => {
+    if (!requisition.value) return false;
+    return Boolean(requisition.value.can?.cancel);
+});
+
+const cancelRequisition = async () => {
+    if (!requisition.value) return;
+    const confirmed = await confirmDialog({
+        title: 'Cancel Requisition',
+        message: 'Are you sure you want to cancel this requisition? Committed budget will be released.',
+        confirmText: 'Cancel Requisition',
+        danger: true,
+    });
+    if (!confirmed) return;
+
+    isCancelling.value = true;
+    try {
+        await api.post(`/requisitions/${route.params.id}/cancel`);
+        toast.success('Requisition cancelled.');
+        await fetchRequisition();
+        await fetchAuditLogs();
+        auditLogPage.value = 1;
+    } catch (error: unknown) {
+        toast.error(extractApiError(error, 'Failed to cancel requisition.'));
+    } finally {
+        isCancelling.value = false;
+    }
+};
 
 const recallRequest = async () => {
     const confirmed = await confirmDialog({
@@ -381,6 +471,10 @@ const updateStatus = async (newStatus: string) => {
             toast.warning("Invalid payment amount."); 
             return; 
         }
+        if (hasVariance.value && !paymentNotes.value.trim()) {
+            toast.warning("Please provide a justification note for the price variance before paying.");
+            return;
+        }
         payload.payment_amount = partialPaymentAmount.value;
         if (hasVariance.value) payload.reason = `Payment Note: ${paymentNotes.value}`;
     }
@@ -394,7 +488,7 @@ const updateStatus = async (newStatus: string) => {
         auditLogPage.value = 1;
         showRejectInput.value = false; rejectReason.value = ''; paymentNotes.value = '';
     } catch (error: unknown) {
-        toast.error("Failed to update status.");
+        toast.error(extractApiError(error, 'Failed to update status.'));
     } finally {
         isProcessing.value = false;
     }
@@ -520,19 +614,19 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                 <div><h3 class="fw-bold text-dark mb-0">{{ t('req.detailsTitle') }}</h3><p class="text-muted mb-0 small">{{ t('req.detailsSubtitle') }}</p></div>
             </div>
             <div class="d-flex flex-wrap gap-2">
-                <button v-if="isPOMatch && ['admin', 'finance'].includes(currentUser.role)" @click="emailPoToVendor" class="btn btn-dark shadow-sm" :disabled="isSendingPo"><span v-if="isSendingPo" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-envelope me-2"></i>Email PO to Vendor</button>
-                <button v-if="isPOMatch" @click="downloadPo" class="btn btn-outline-dark shadow-sm" :disabled="isDownloading"><span v-if="isDownloading" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-file-pdf me-2"></i>Download PO</button>
+                <button v-if="isPOMatch && ['admin', 'finance'].includes(currentUser.role)" @click="emailPoToVendor" class="btn btn-dark shadow-sm" :disabled="isSendingPo"><span v-if="isSendingPo" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-envelope me-2"></i>{{ t('req.emailPoToVendor') }}</button>
+                <button v-if="isPOMatch" @click="downloadPo" class="btn btn-outline-dark shadow-sm" :disabled="isDownloading"><span v-if="isDownloading" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-file-pdf me-2"></i>{{ t('req.downloadPo') }}</button>
                 <button v-if="canApprove" @click="updateStatus('Approved')" class="btn btn-success fw-bold shadow-sm" :disabled="isProcessing"><span v-if="isProcessing" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-check me-1"></i> {{ t('req.approve') }}</button>
                 <button v-if="canApprove" @click="showRejectInput = true" class="btn btn-danger fw-bold shadow-sm" :disabled="isProcessing"><i class="fa-solid fa-xmark me-1"></i> {{ t('req.reject') }}</button>
                 <router-link v-if="canEditDraft && requisition" :to="`/create?id=${requisition._id || requisition.id}`" class="btn btn-primary fw-bold shadow-sm"><i class="fa-solid fa-pen-to-square me-2"></i>{{ t('req.editDraft') }}</router-link>
-                <button v-if="canRecall" @click="recallRequest" class="btn btn-warning fw-bold shadow-sm" :disabled="isRecalling || isProcessing"><span v-if="isRecalling" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-rotate-left me-2"></i>Recall to Draft</button>
-                <button @click="duplicateToDraft" class="btn btn-outline-secondary shadow-sm" :disabled="isProcessing"><i class="fa-regular fa-clone me-2"></i>{{ t('req.duplicateDraft') }}</button>
+                <button v-if="canRecall" @click="recallRequest" class="btn btn-warning fw-bold shadow-sm" :disabled="isRecalling || isProcessing"><span v-if="isRecalling" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-rotate-left me-2"></i>{{ t('req.recallToDraft') }}</button>
+                <button v-if="canCancel" @click="cancelRequisition" class="btn btn-outline-danger fw-bold shadow-sm" :disabled="isCancelling || isProcessing"><span v-if="isCancelling" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-ban me-2"></i>Cancel Request</button>
+                <button v-if="requisition" @click="duplicateToDraft" class="btn btn-outline-secondary shadow-sm" :disabled="isProcessing"><i class="fa-regular fa-clone me-2"></i>{{ t('req.duplicateDraft') }}</button>
             </div>
         </div>
 
-        <div v-if="loading" class="text-center py-5"><div class="spinner-border text-primary" role="status"></div></div>
-
-        <div v-else-if="requisition" class="row">
+        <AsyncState :loading="loading" :error="loadError" @retry="loadAll">
+        <div v-if="requisition" class="row">
             <div class="col-lg-8">
                 <div class="card border-0 shadow-sm mb-4">
                     <div class="card-body p-4">
@@ -544,7 +638,7 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                             <div class="text-end d-flex flex-column align-items-end gap-1">
                                 <div class="d-flex align-items-center flex-wrap gap-2 mb-1">
                                     <span v-if="requisition.is_over_budget" class="badge bg-danger px-3 py-2 fs-6 shadow-sm border border-danger"><i class="fa-solid fa-triangle-exclamation me-1"></i> OVER BUDGET</span>
-                                    <span class="badge px-3 py-2 fs-6 shadow-sm border" :class="getStatusBadge(requisition.status)"><i v-if="requisition.status === 'Reconciled'" class="fa-solid fa-shield-halved me-1"></i>{{ requisition.status }}</span>
+                                    <span class="badge px-3 py-2 fs-6 shadow-sm border" :class="getStatusBadge(requisition.status)"><i v-if="requisition.status === 'Reconciled'" class="fa-solid fa-shield-halved me-1"></i>{{ translateStatus(requisition.status) }}</span>
                                 </div>
                                 <span v-if="requisition.status === 'Pending' && requisition.approval_stage" class="small text-muted fw-bold">Awaiting: {{ requisition.approval_stage }}</span>
                             </div>
@@ -569,12 +663,12 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                         <div class="table-responsive">
                             <table class="table table-bordered align-middle mb-0">
                                 <thead class="bg-light"><tr><th class="small text-secondary">Item Name</th><th class="small text-secondary text-end" style="width: 120px;">Price</th><th class="small text-secondary text-center" style="width: 80px;">Qty</th><th class="small text-secondary text-end" style="width: 140px;">Total ({{ requisition.currency }})</th></tr></thead>
-                                <tbody><tr v-for="(item, index) in requisition.items" :key="index"><td class="fw-medium">{{ item.name }}</td><td class="text-end text-muted">{{ requisition.currency === 'USD' ? '$' : 'Rp' }}{{ Number(item.price).toLocaleString() }}</td><td class="text-center">{{ item.qty }}</td><td class="text-end fw-bold">{{ requisition.currency === 'USD' ? '$' : 'Rp' }}{{ (item.price * item.qty).toLocaleString() }}</td></tr></tbody>
+                                <tbody><tr v-for="(item, index) in requisition.items" :key="index"><td class="fw-medium">{{ item.name }}</td><td class="text-end text-muted">{{ formatMoney(item.price, requisition.currency) }}</td><td class="text-center">{{ item.qty }}</td><td class="text-end fw-bold">{{ formatMoney(item.price * item.qty, requisition.currency) }}</td></tr></tbody>
                                 <tfoot>
-                                    <tr class="bg-light"><td colspan="3" class="text-end fw-bold text-uppercase small text-secondary">Subtotal</td><td class="text-end fw-bold text-dark">{{ requisition.currency === 'USD' ? '$' : 'Rp' }}{{ Number(requisition.subtotal || 0).toLocaleString() }}</td></tr>
-                                    <tr class="bg-light"><td colspan="3" class="text-end fw-bold text-uppercase small text-secondary border-top-0 pt-0">VAT / PPN (11%)</td><td class="text-end fw-bold text-dark border-top-0 pt-0">{{ requisition.currency === 'USD' ? '$' : 'Rp' }}{{ Number(requisition.tax_amount || 0).toLocaleString() }} <span v-if="requisition.has_tax === false" class="text-muted small ms-1">(Exempt)</span></td></tr>
-                                    <tr class="bg-light"><td colspan="3" class="text-end fw-bold text-uppercase small text-secondary border-top-0 pt-0">Grand Total</td><td class="text-end fw-bold fs-5 text-primary border-top-0 pt-0">{{ requisition.currency === 'USD' ? '$' : 'Rp' }}{{ Number(requisition.total_price).toLocaleString() }}</td></tr>
-                                    <tr v-if="requisition.currency === 'USD'" class="bg-light"><td colspan="4" class="text-end small text-muted border-top-0 pt-0">Converted: Rp{{ (requisition.total_price * requisition.exchange_rate).toLocaleString() }} (Rate: {{ requisition.exchange_rate }})</td></tr>
+                                    <tr class="bg-light"><td colspan="3" class="text-end fw-bold text-uppercase small text-secondary">Subtotal</td><td class="text-end fw-bold text-dark">{{ formatMoney(requisition.subtotal || 0, requisition.currency) }}</td></tr>
+                                    <tr class="bg-light"><td colspan="3" class="text-end fw-bold text-uppercase small text-secondary border-top-0 pt-0">VAT / PPN (11%)</td><td class="text-end fw-bold text-dark border-top-0 pt-0">{{ formatMoney(requisition.tax_amount || 0, requisition.currency) }} <span v-if="requisition.has_tax === false" class="text-muted small ms-1">(Exempt)</span></td></tr>
+                                    <tr class="bg-light"><td colspan="3" class="text-end fw-bold text-uppercase small text-secondary border-top-0 pt-0">Grand Total</td><td class="text-end fw-bold fs-5 text-primary border-top-0 pt-0">{{ formatMoney(requisition.total_price, requisition.currency) }}</td></tr>
+                                    <tr v-if="requisition.currency === 'USD'" class="bg-light"><td colspan="4" class="text-end small text-muted border-top-0 pt-0">Converted: {{ formatMoney(requisition.total_price * requisition.exchange_rate, 'IDR') }} (Rate: {{ requisition.exchange_rate }})</td></tr>
                                 </tfoot>
                             </table>
                         </div>
@@ -628,7 +722,7 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
 
                 <div class="card border-0 shadow-sm mb-4 boxq-cv-auto">
                     <div class="card-body p-4">
-                        <h6 class="fw-bold text-dark mb-4"><i class="fa-solid fa-clock-rotate-left me-2"></i>SOC2 Audit Trail</h6>
+                        <h6 class="fw-bold text-dark mb-4"><i class="fa-solid fa-clock-rotate-left me-2"></i>{{ t('req.auditTrail') }}</h6>
                         <div v-if="auditLogs.length === 0" class="text-muted small">No activity recorded yet.</div>
                         <div v-else class="position-relative ms-2">
                             <div class="border-start border-2 position-absolute h-100" style="left: 6px; border-color: #e9ecef !important;"></div>
@@ -663,6 +757,55 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
 
             <div class="col-lg-4">
                 
+                <!-- Fulfillment & Shipment Tracking Card -->
+                <div v-if="isPOMatch" class="card border-0 shadow-sm mb-4 border-top border-primary border-3" data-testid="req-fulfillment-card">
+                    <div class="card-body p-4">
+                        <div class="d-flex justify-content-between align-items-center mb-3 gap-2 flex-wrap">
+                            <h6 class="fw-bold text-dark mb-0">
+                                <i class="fa-solid fa-truck-fast text-primary me-2"></i>{{ t('req.fulfillmentTitle') }}
+                            </h6>
+                            <span class="badge" :class="getFulfillmentStatusBadge(requisition.fulfillment_status || 'Pending')">
+                                <i class="fa-solid me-1" :class="getFulfillmentStatusIcon(requisition.fulfillment_status || 'Pending')"></i>
+                                {{ translateFulfillment(requisition.fulfillment_status || 'Pending') }}
+                            </span>
+                        </div>
+                        <div v-if="requisition.po_number" class="small mb-2">
+                            <span class="text-muted">{{ t('po.poNumber') }}: </span>
+                            <span class="font-monospace fw-bold text-dark">{{ requisition.po_number }}</span>
+                        </div>
+                        <div class="small bg-light rounded p-3 mb-3">
+                            <div class="d-flex justify-content-between mb-1">
+                                <span class="text-muted">{{ t('fulfillment.carrier') }}</span>
+                                <span class="fw-semibold text-dark">{{ requisition.shipping_carrier || '—' }}</span>
+                            </div>
+                            <div class="d-flex justify-content-between mb-1">
+                                <span class="text-muted">{{ t('fulfillment.trackingNumber') }}</span>
+                                <span class="font-monospace fw-semibold text-dark">{{ requisition.tracking_number || '—' }}</span>
+                            </div>
+                            <div class="d-flex justify-content-between">
+                                <span class="text-muted">{{ t('fulfillment.expectedDelivery') }}</span>
+                                <span class="fw-semibold text-dark">{{ requisition.expected_delivery_date || '—' }}</span>
+                            </div>
+                            <div v-if="requisition.fulfillment_notes" class="mt-2 pt-2 border-top text-muted">
+                                {{ requisition.fulfillment_notes }}
+                            </div>
+                        </div>
+                        <div v-if="requisition.fulfillment_history && requisition.fulfillment_history.length > 0">
+                            <div class="text-uppercase small fw-bold text-muted mb-2">{{ t('fulfillment.timeline') }}</div>
+                            <div v-for="(ev, idx) in requisition.fulfillment_history" :key="idx" class="small border-start border-2 border-primary ps-2 mb-2">
+                                <div class="fw-semibold text-dark">
+                                    {{ translateFulfillment(ev.status) }}
+                                    <span v-if="ev.actor" class="text-muted fw-normal">• {{ ev.actor }}</span>
+                                </div>
+                                <div v-if="ev.tracking_number" class="font-monospace text-muted" style="font-size: 0.72rem;">
+                                    {{ ev.carrier ? `${ev.carrier}: ` : '' }}{{ ev.tracking_number }}
+                                </div>
+                                <div v-if="ev.timestamp" class="text-muted" style="font-size: 0.72rem;">{{ formatDate(ev.timestamp) }}</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
                 <div
                     v-if="aiSummary"
                     class="card border-0 shadow-sm mb-4 border-top border-3"
@@ -692,7 +835,7 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                         
                         <select v-model="selectedVendorId" class="form-select mb-3 shadow-sm border-0">
                             <option value="" disabled>Select an Approved Vendor...</option>
-                            <option v-for="v in vendors" :key="v._id || v.id" :value="v._id || v.id">{{ v.name }} ({{ v.email }})</option>
+                            <option v-for="v in eligibleVendors" :key="v._id || v.id" :value="v._id || v.id">{{ v.name }} ({{ v.email }})</option>
                         </select>
                         
                         <button @click="assignVendorAndCreatePo" class="btn btn-dark w-100 fw-bold shadow-sm" :disabled="!selectedVendorId || isProcessing">
@@ -733,7 +876,7 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                             <div class="small text-dark">
                                 <div class="d-flex justify-content-between mb-2"><span class="text-muted fw-bold">Processed By:</span><span class="fw-bold">{{ requisition.paid_by || 'Unknown' }}</span></div>
                                 <div class="d-flex justify-content-between mb-2"><span class="text-muted fw-bold">Bank Reference:</span><span class="fw-bold">{{ requisition.vendor_bank_code }} - {{ requisition.vendor_account_number }}</span></div>
-                                <div class="d-flex justify-content-between align-items-center mt-3 border-top pt-2 border-success border-opacity-25"><span class="text-muted fw-bold">Final Amount Paid:</span><span class="fw-bold fs-6 text-success">Rp{{ Number(requisition.amount_paid).toLocaleString() }}</span></div>
+                                <div class="d-flex justify-content-between align-items-center mt-3 border-top pt-2 border-success border-opacity-25"><span class="text-muted fw-bold">Final Amount Paid:</span><span class="fw-bold fs-6 text-success">{{ formatMoney(requisition.amount_paid, 'IDR') }}</span></div>
                             </div>
                             <div v-if="['finance', 'admin'].includes(currentUser.role)" class="mt-4 pt-3 border-top"><button @click="updateStatus('Reconciled')" class="btn btn-dark w-100 fw-bold shadow-sm" :disabled="isProcessing"><span v-if="isProcessing" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-file-signature me-2"></i> Mark as Reconciled</button><p class="small text-muted text-center mt-2 mb-0">Click only after verifying the bank statement.</p></div>
                         </div>
@@ -744,8 +887,27 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                         </div>
 
                         <div v-else-if="requisition.status === 'Payment Failed'" class="alert alert-danger border-0 mb-0 text-start shadow-sm bg-danger bg-opacity-10">
-                            <div class="d-flex align-items-center mb-3 border-bottom border-danger border-opacity-25 pb-3"><div class="bg-danger text-white rounded-circle d-flex justify-content-center align-items-center me-3" style="width: 42px; height: 42px;"><i class="fa-solid fa-triangle-exclamation fs-5"></i></div><div><h6 class="fw-bold text-danger mb-0">Bank Transfer Failed</h6><span class="small text-muted">Please check vendor details and retry.</span></div></div>
-                            <button @click="updateStatus('Processing Payment')" class="btn btn-danger w-100 fw-bold py-2 shadow-sm mt-2" :disabled="isProcessing"><span v-if="isProcessing" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-rotate-right me-2"></i> Retry Payment</button>
+                            <div class="d-flex align-items-center mb-3 border-bottom border-danger border-opacity-25 pb-3"><div class="bg-danger text-white rounded-circle d-flex justify-content-center align-items-center me-3" style="width: 42px; height: 42px;"><i class="fa-solid fa-triangle-exclamation fs-5"></i></div><div><h6 class="fw-bold text-danger mb-0">Bank Transfer Failed</h6><span class="small text-muted">Verify vendor bank details and retry payment.</span></div></div>
+                            <div class="small text-dark mb-2">
+                                <strong>Current Bank:</strong> {{ requisition.vendor_bank_code || '—' }} · {{ requisition.vendor_account_number || '—' }} ({{ requisition.vendor_account_name || '—' }})
+                            </div>
+                            <button type="button" @click="showFailedInvoiceEdit = !showFailedInvoiceEdit" class="btn btn-outline-dark btn-sm w-100 mb-2 fw-bold">
+                                <i class="fa-solid fa-pen me-1"></i>{{ showFailedInvoiceEdit ? 'Hide Bank / Invoice Update' : 'Update Vendor Bank & Re-upload Invoice' }}
+                            </button>
+                            <div v-if="showFailedInvoiceEdit" class="bg-white rounded p-2 border mb-3 d-flex flex-column gap-2">
+                                <input type="number" v-model="invoiceAmountInput" class="form-control form-control-sm" placeholder="Invoice Total" step="0.01" min="0.01">
+                                <select v-model="bankCodeInput" class="form-select form-select-sm"><option value="" disabled>Select Bank...</option><option v-for="bank in indonesianBanks" :key="bank.code" :value="bank.code">{{ bank.name }}</option></select>
+                                <input type="text" v-model="accountNumberInput" class="form-control form-control-sm" placeholder="Account Number">
+                                <input type="text" v-model="accountNameInput" class="form-control form-control-sm" placeholder="Account Name">
+                                <input type="file" @change="handleInvoiceSelect" class="form-control form-control-sm" accept=".pdf,.jpg,.png">
+                                <button type="button" @click="submitInvoice" class="btn btn-dark btn-sm fw-bold" :disabled="!invoiceFile || !invoiceAmountInput || !bankCodeInput || !accountNumberInput || !accountNameInput || isUploadingInvoice">
+                                    Save Updated Bank &amp; Invoice
+                                </button>
+                            </div>
+                            <div v-if="hasVariance" class="mb-2">
+                                <textarea v-model="paymentNotes" class="form-control form-control-sm border-warning bg-white" rows="2" placeholder="Price variance note required before retry..."></textarea>
+                            </div>
+                            <button @click="updateStatus('Processing Payment')" class="btn btn-danger w-100 fw-bold py-2 shadow-sm mt-1" :disabled="isProcessing || (hasVariance && !paymentNotes.trim())"><span v-if="isProcessing" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-rotate-right me-2"></i> Retry Payment</button>
                         </div>
                         
                         <div v-else>
@@ -763,7 +925,7 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                                     <div class="d-flex align-items-center text-success">
                                         <i class="fa-solid fa-file-invoice fs-4 me-2"></i>
                                         <div>
-                                            <span class="small fw-bold d-block mb-1">Total: {{ requisition.currency === 'USD' ? '$' : 'Rp' }}{{ Number(requisition.invoice_amount).toLocaleString() }}</span>
+                                            <span class="small fw-bold d-block mb-1">Total: {{ formatMoney(requisition.invoice_amount, requisition.currency) }}</span>
                                             <span class="small opacity-75 d-block">{{ requisition.vendor_bank_code }} - {{ requisition.vendor_account_number }}</span>
                                         </div>
                                     </div>
@@ -844,7 +1006,7 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                             </div>
 
                             <div v-if="canPay" class="mt-3">
-                                <div class="d-flex justify-content-between mb-2 small fw-bold"><span class="text-muted">Total Paid to Date:</span><span class="text-primary">Rp{{ Number(requisition.amount_paid || 0).toLocaleString() }}</span></div>
+                                <div class="d-flex justify-content-between mb-2 small fw-bold"><span class="text-muted">Total Paid to Date:</span><span class="text-primary">{{ formatMoney(requisition.amount_paid || 0, 'IDR') }}</span></div>
                                 <div class="input-group mb-3 shadow-sm"><span class="input-group-text bg-white text-dark fw-bold">Pay Now (Rp)</span><input type="number" v-model="partialPaymentAmount" class="form-control fw-bold text-end" step="1" min="1"></div>
                                 <div v-if="hasVariance" class="alert alert-warning border-warning border-2 bg-warning bg-opacity-10 p-3 mb-3"><h6 class="fw-bold text-dark mb-1"><i class="fa-solid fa-triangle-exclamation text-warning me-2"></i>Price Variance Detected</h6><p class="small text-muted mb-2">The uploaded invoice amount differs from the requested total. Please provide a justification.</p><textarea v-model="paymentNotes" class="form-control border-warning shadow-sm bg-white" rows="2" placeholder="Explain the price difference..." required></textarea></div>
                                 <button @click="updateStatus('Processing Payment')" class="btn btn-primary w-100 fw-bold py-3 text-white transition-all shadow-sm" :disabled="isProcessing || !canSubmitPayment"><span v-if="isProcessing" class="spinner-border spinner-border-sm me-2"></span><i v-else class="fa-solid fa-money-bill-transfer me-2"></i> Initiate Transfer to {{ requisition.vendor_bank_code }}</button>
@@ -862,6 +1024,7 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                 </div>
             </div>
         </div>
+        </AsyncState>
         <!-- Inline Attachment Preview Modal -->
         <div v-if="previewUrl" class="modal-backdrop fade show" style="opacity: 0.6;"></div>
         <div v-if="previewUrl" class="modal d-block" tabindex="-1" @click.self="closeFilePreview">

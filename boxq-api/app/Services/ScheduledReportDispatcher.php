@@ -84,11 +84,32 @@ class ScheduledReportDispatcher
             return [$pdf->output(), "boxq_report_{$stamp}.pdf", 'application/pdf'];
         }
 
-        $rows = Requisition::query()
-            ->whereBetween('created_at', [$filter->dateFrom, $filter->dateTo])
+        $rowsQuery = Requisition::query()
+            ->whereBetween('created_at', [$filter->dateFrom, $filter->dateTo]);
+
+        if ($filter->departments !== []) {
+            $rowsQuery->whereIn('department', $filter->departments);
+        }
+        if ($filter->statuses !== []) {
+            $rowsQuery->whereIn('status', $filter->statuses);
+        }
+        if ($filter->currencies !== []) {
+            $rowsQuery->whereIn('currency', $filter->currencies);
+        }
+        if ($filter->categories !== []) {
+            $rowsQuery->whereIn('category', $filter->categories);
+        }
+
+        $rows = $rowsQuery
             ->orderBy('created_at', 'desc')
             ->limit(1000)
             ->get();
+
+        $csvSafe = static function (string $val): string {
+            return ($val !== '' && in_array($val[0], ['=', '+', '-', '@', "\t", "\r"], true))
+                ? "'".$val
+                : $val;
+        };
 
         if ($format === 'excel' || $format === 'xlsx') {
             $xml = '<?xml version="1.0" encoding="UTF-8"?>'
@@ -98,10 +119,10 @@ class ScheduledReportDispatcher
 
             foreach ($rows as $r) {
                 $xml .= '<Row>'
-                    .'<Cell><Data ss:Type="String">'.htmlspecialchars((string) $r->getKey(), ENT_XML1).'</Data></Cell>'
-                    .'<Cell><Data ss:Type="String">'.htmlspecialchars((string) $r->department, ENT_XML1).'</Data></Cell>'
-                    .'<Cell><Data ss:Type="String">'.htmlspecialchars((string) ($r->vendor_account_name ?? ''), ENT_XML1).'</Data></Cell>'
-                    .'<Cell><Data ss:Type="String">'.htmlspecialchars((string) $r->status, ENT_XML1).'</Data></Cell>'
+                    .'<Cell><Data ss:Type="String">'.htmlspecialchars($csvSafe((string) $r->getKey()), ENT_XML1).'</Data></Cell>'
+                    .'<Cell><Data ss:Type="String">'.htmlspecialchars($csvSafe((string) $r->department), ENT_XML1).'</Data></Cell>'
+                    .'<Cell><Data ss:Type="String">'.htmlspecialchars($csvSafe((string) ($r->vendor_account_name ?? '')), ENT_XML1).'</Data></Cell>'
+                    .'<Cell><Data ss:Type="String">'.htmlspecialchars($csvSafe((string) $r->status), ENT_XML1).'</Data></Cell>'
                     .'<Cell><Data ss:Type="Number">'.$r->baseAmountUsd().'</Data></Cell>'
                     .'</Row>';
             }
@@ -115,13 +136,13 @@ class ScheduledReportDispatcher
         fputcsv($stream, ['ID', 'Requester', 'Department', 'Category', 'Vendor', 'Status', 'Currency', 'Total', 'USD']);
         foreach ($rows as $r) {
             fputcsv($stream, [
-                (string) $r->getKey(),
-                (string) $r->requester,
-                (string) $r->department,
-                (string) ($r->category ?? 'General'),
-                (string) ($r->vendor_account_name ?? ''),
-                (string) $r->status,
-                (string) $r->currency,
+                $csvSafe((string) $r->getKey()),
+                $csvSafe((string) $r->requester),
+                $csvSafe((string) $r->department),
+                $csvSafe((string) ($r->category ?? 'General')),
+                $csvSafe((string) ($r->vendor_account_name ?? '')),
+                $csvSafe((string) $r->status),
+                $csvSafe((string) $r->currency),
                 (string) $r->total_price,
                 (string) $r->baseAmountUsd(),
             ]);

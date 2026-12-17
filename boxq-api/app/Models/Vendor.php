@@ -108,6 +108,10 @@ class Vendor extends Model
 
     public function canReceivePurchaseOrder(): bool
     {
-        return $this->is_active !== false && ! in_array($this->status, [self::STATUS_BLOCKED, self::STATUS_SUSPENDED], true);
+        $status = $this->status ?: self::STATUS_APPROVED;
+
+        return $this->is_active !== false
+            && in_array($status, [self::STATUS_APPROVED, self::STATUS_PREFERRED], true)
+            && $this->compliance_status !== self::COMPLIANCE_NON_COMPLIANT;
     }
 }

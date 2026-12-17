@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia';
 import api from '../services/api';
 
-interface User {
+export interface AuthUser {
     id?: string;
     _id?: string;
     name: string;
@@ -9,37 +9,56 @@ interface User {
     role: string;
     department: string;
     avatar?: string;
+    two_factor_enabled?: boolean;
+    permissions?: string[];
 }
 
 interface AuthState {
-    user: User | null;
+    user: AuthUser | null;
     token: string | null;
+}
+
+function readStoredUser(): AuthUser | null {
+    const raw = localStorage.getItem('user');
+    if (!raw) return null;
+    try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? (parsed as AuthUser) : null;
+    } catch {
+        localStorage.removeItem('user');
+        return null;
+    }
 }
 
 export const useAuthStore = defineStore('auth', {
     state: (): AuthState => ({
-        user: JSON.parse(localStorage.getItem('user') || 'null'),
+        user: readStoredUser(),
         token: localStorage.getItem('token') || null,
     }),
-    
+
     getters: {
         isAuthenticated: (state) => !!state.token,
         currentUser: (state) => state.user,
         userRole: (state) => state.user?.role || 'employee',
     },
-    
+
     actions: {
-        setAuth(user: User, token: string) {
+        setAuth(user: AuthUser, token: string) {
             this.user = user;
             this.token = token;
             localStorage.setItem('user', JSON.stringify(user));
             localStorage.setItem('token', token);
         },
-        
+
+        updateUser(user: AuthUser) {
+            this.user = user;
+            localStorage.setItem('user', JSON.stringify(user));
+        },
+
         async logout() {
             try {
                 if (this.token) {
-                    await api.post('/logout').catch(() => {}); 
+                    await api.post('/logout').catch(() => {});
                 }
             } finally {
                 this.clearAuth();
@@ -57,13 +76,14 @@ export const useAuthStore = defineStore('auth', {
             if (!this.token) return false;
             try {
                 const response = await api.get('/user');
-                this.user = response.data;
-                localStorage.setItem('user', JSON.stringify(response.data));
+                const user = response.data?.data || response.data;
+                this.user = user;
+                localStorage.setItem('user', JSON.stringify(user));
                 return true;
             } catch {
                 this.clearAuth();
                 return false;
             }
-        }
-    }
+        },
+    },
 });

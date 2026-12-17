@@ -53,13 +53,24 @@ class GoodsReceiptController extends Controller
 
     public function forRequisition(Requisition $requisition): JsonResponse
     {
+        $this->authorize('viewAny', GoodsReceipt::class);
         $this->authorize('view', $requisition);
 
-        $po = PurchaseOrder::query()->where('requisition_id', (string) $requisition->getKey())->first();
-        $receipts = GoodsReceipt::query()
+        $po = PurchaseOrder::query()
             ->where('requisition_id', (string) $requisition->getKey())
+            ->where('status', '!=', PurchaseOrder::STATUS_CANCELLED)
             ->orderBy('created_at', 'desc')
-            ->get();
+            ->first();
+        $receiptsQuery = GoodsReceipt::query()
+            ->where('requisition_id', (string) $requisition->getKey())
+            ->orderBy('created_at', 'desc');
+        if ($po) {
+            $receiptsQuery->where(function ($q) use ($po) {
+                $q->where('purchase_order_id', (string) $po->getKey())
+                    ->orWhereNull('purchase_order_id');
+            });
+        }
+        $receipts = $receiptsQuery->get();
 
         return response()->json([
             'requisition_id' => (string) $requisition->getKey(),

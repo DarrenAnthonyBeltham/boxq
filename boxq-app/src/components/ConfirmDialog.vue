@@ -1,8 +1,17 @@
 <script setup lang="ts">
-import { watch, nextTick, ref } from 'vue';
+import { watch, nextTick, ref, computed } from 'vue';
 import { dialogState, closeDialog } from '../composables/useDialog';
+import { useI18n } from '../i18n';
 
+const { t } = useI18n();
 const inputRef = ref<HTMLInputElement | null>(null);
+
+const cancelText = computed(() =>
+    !dialogState.cancelLabel || dialogState.cancelLabel === 'Cancel' ? t('common.cancel') : dialogState.cancelLabel
+);
+const confirmText = computed(() =>
+    !dialogState.confirmLabel || dialogState.confirmLabel === 'Confirm' ? t('common.confirm') : dialogState.confirmLabel
+);
 
 watch(() => dialogState.open, async (isOpen) => {
     if (isOpen && dialogState.mode === 'prompt') {
@@ -35,7 +44,7 @@ const handleSubmit = () => {
             <div class="modal-content border-0 shadow-lg rounded-4">
                 <div class="modal-header" :class="dialogState.danger ? 'bg-danger text-white' : 'bg-dark text-white'">
                     <h6 class="modal-title fw-bold mb-0">{{ dialogState.title }}</h6>
-                    <button type="button" class="btn-close btn-close-white" aria-label="Close" @click="closeDialog(false)"></button>
+                    <button type="button" class="btn-close btn-close-white" :aria-label="t('common.close')" @click="closeDialog(false)"></button>
                 </div>
                 <form @submit.prevent="handleSubmit">
                     <div class="modal-body p-4">
@@ -52,7 +61,7 @@ const handleSubmit = () => {
                     </div>
                     <div class="modal-footer border-top-0 pt-0">
                         <button type="button" class="btn btn-light btn-sm px-3" @click="closeDialog(false)">
-                            {{ dialogState.cancelLabel }}
+                            {{ cancelText }}
                         </button>
                         <button
                             type="submit"
@@ -60,7 +69,7 @@ const handleSubmit = () => {
                             :class="dialogState.danger ? 'btn-danger' : 'btn-dark'"
                             :disabled="dialogState.mode === 'prompt' && dialogState.required && !dialogState.inputValue.trim()"
                         >
-                            {{ dialogState.confirmLabel }}
+                            {{ confirmText }}
                         </button>
                     </div>
                 </form>

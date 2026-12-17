@@ -27,6 +27,7 @@ use App\Http\Controllers\VendorController;
 use App\Http\Controllers\VendorPortalController;
 use App\Http\Controllers\XenditWebhookController;
 use App\Http\Middleware\EnsureAccountIsActive;
+use App\Http\Middleware\EnsureFullAccessToken;
 use Illuminate\Support\Facades\Route;
 
 Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:login');
@@ -37,6 +38,7 @@ Route::get('/health', [IntegrationController::class, 'health']);
 Route::get('/auth/sso/providers', [SecurityAndComplianceController::class, 'ssoProviders']);
 Route::get('/auth/sso/{provider}/redirect', [SecurityAndComplianceController::class, 'ssoRedirect'])->middleware('throttle:login');
 Route::match(['get', 'post'], '/auth/sso/{provider}/callback', [SecurityAndComplianceController::class, 'ssoCallback'])->middleware('throttle:login');
+Route::post('/auth/sso/exchange', [SecurityAndComplianceController::class, 'exchangeSsoCode'])->middleware('throttle:login');
 
 Route::get('/requisitions/{id}/email-approval', [RequisitionController::class, 'emailApproval'])
     ->middleware('throttle:webhook');
@@ -46,7 +48,7 @@ Route::post('/requisitions/{id}/email-approval', [RequisitionController::class, 
 Route::post('/webhooks/xendit', [XenditWebhookController::class, 'handleDisbursement'])
     ->middleware(['xendit.webhook', 'throttle:webhook']);
 
-Route::middleware(['auth:sanctum', EnsureAccountIsActive::class])->group(function () {
+Route::middleware(['auth:sanctum', EnsureAccountIsActive::class, EnsureFullAccessToken::class])->group(function () {
     Route::post('/logout', [AuthController::class, 'logout']);
     Route::get('/user', [AuthController::class, 'me']);
 
@@ -110,6 +112,8 @@ Route::middleware(['auth:sanctum', EnsureAccountIsActive::class])->group(functio
     Route::get('/vendor-portal/orders/{requisition}/invoice', [VendorPortalController::class, 'downloadInvoice']);
     Route::get('/vendor-portal/purchase-orders', [VendorPortalController::class, 'purchaseOrders']);
     Route::post('/vendor-portal/purchase-orders/{purchaseOrder}/acknowledge', [VendorPortalController::class, 'acknowledgePurchaseOrder']);
+    Route::post('/vendor-portal/purchase-orders/{purchaseOrder}/fulfillment', [VendorPortalController::class, 'updateFulfillment']);
+    Route::get('/vendor-portal/purchase-orders/{purchaseOrder}/pdf', [VendorPortalController::class, 'downloadPurchaseOrderPdf']);
     Route::get('/vendor-portal/rfqs', [VendorPortalController::class, 'rfqs']);
     Route::post('/vendor-portal/rfqs/{rfq}/quote', [VendorPortalController::class, 'submitRfqQuote']);
 
@@ -199,6 +203,7 @@ Route::middleware(['auth:sanctum', EnsureAccountIsActive::class])->group(functio
     Route::get('/purchase-orders/{purchase_order}', [PurchaseOrderController::class, 'show']);
     Route::post('/purchase-orders/{purchase_order}/send', [PurchaseOrderController::class, 'send']);
     Route::post('/purchase-orders/{purchase_order}/amend', [PurchaseOrderController::class, 'amend']);
+    Route::patch('/purchase-orders/{purchase_order}/fulfillment', [PurchaseOrderController::class, 'updateFulfillment']);
     Route::post('/purchase-orders/{purchase_order}/close', [PurchaseOrderController::class, 'close']);
     Route::post('/purchase-orders/{purchase_order}/cancel', [PurchaseOrderController::class, 'cancel']);
     Route::get('/purchase-orders/{purchase_order}/pdf', [PurchaseOrderController::class, 'downloadPdf'])
@@ -229,27 +234,29 @@ Route::middleware(['auth:sanctum', EnsureAccountIsActive::class])->group(functio
     Route::get('/integrations/erp', [IntegrationController::class, 'listErp']);
     Route::post('/integrations/erp', [IntegrationController::class, 'storeErp']);
     Route::post('/integrations/erp/{connection}/sync', [IntegrationController::class, 'syncErp']);
+    Route::get('/integrations/api-keys', [IntegrationController::class, 'listApiKeys']);
     Route::post('/integrations/api-keys', [IntegrationController::class, 'createApiKey']);
+    Route::delete('/integrations/api-keys/{tokenId}', [IntegrationController::class, 'revokeApiKey']);
 
     // Phase 6: AI Procurement Intelligence
     Route::get('/ai/requisitions/{requisition}/summary', [AiController::class, 'approvalSummary']);
     Route::get('/ai/invoices/{invoice}/explain-match', [AiController::class, 'explainMatch']);
     Route::post('/ai/spend-query', [AiController::class, 'nlSpendQuery']);
     Route::post('/ai/vendor-recommendations', [AiController::class, 'recommendVendors']);
+});
 
-    // Public Versioned REST API v1 (Scoped API Key abilities enforced)
-    Route::prefix('v1')->group(function () {
-        Route::middleware('ability:v1:read')->group(function () {
-            Route::get('/requisitions', [RequisitionController::class, 'index']);
-            Route::get('/purchase-orders', [PurchaseOrderController::class, 'index']);
-            Route::get('/vendors', [VendorController::class, 'index']);
-            Route::get('/invoices', [InvoiceController::class, 'index']);
-            Route::get('/payments', [PaymentController::class, 'index']);
-        });
+// Public Versioned REST API v1 (Scoped API Key abilities enforced; isolated from internal SPA routes)
+Route::middleware(['auth:sanctum', EnsureAccountIsActive::class])->prefix('v1')->group(function () {
+    Route::middleware('ability:v1:read')->group(function () {
+        Route::get('/requisitions', [RequisitionController::class, 'index']);
+        Route::get('/purchase-orders', [PurchaseOrderController::class, 'index']);
+        Route::get('/vendors', [VendorController::class, 'index']);
+        Route::get('/invoices', [InvoiceController::class, 'index']);
+        Route::get('/payments', [PaymentController::class, 'index']);
+    });
 
-        Route::middleware('ability:v1:write')->group(function () {
-            Route::post('/requisitions', [RequisitionController::class, 'store']);
-            Route::post('/vendors', [VendorController::class, 'store']);
-        });
+    Route::middleware('ability:v1:write')->group(function () {
+        Route::post('/requisitions', [RequisitionController::class, 'store']);
+        Route::post('/vendors', [VendorController::class, 'store']);
     });
 });

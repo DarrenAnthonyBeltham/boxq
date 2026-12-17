@@ -1,3 +1,14 @@
+export const FULFILLMENT_STATUSES = [
+    'Pending',
+    'Acknowledged',
+    'Preparing',
+    'Shipped',
+    'Partially Delivered',
+    'Delivered',
+] as const;
+
+export type FulfillmentStatus = (typeof FULFILLMENT_STATUSES)[number];
+
 export function formatShortId(id: string | number | null | undefined, prefix = ''): string {
     if (!id) return `${prefix}------`;
     return `${prefix}${String(id).slice(-6).toUpperCase()}`;
@@ -41,6 +52,30 @@ export function getPoStatusBadge(status: string): string {
         Cancelled: 'bg-danger text-white',
     };
     return map[status] || 'bg-secondary text-white';
+}
+
+export function getFulfillmentStatusBadge(status?: string | null): string {
+    const map: Record<string, string> = {
+        Pending: 'bg-secondary bg-opacity-10 text-secondary border',
+        Acknowledged: 'bg-primary bg-opacity-10 text-primary border border-primary',
+        Preparing: 'bg-warning bg-opacity-25 text-dark border border-warning',
+        Shipped: 'bg-info bg-opacity-25 text-dark border border-info',
+        'Partially Delivered': 'bg-warning text-dark',
+        Delivered: 'bg-success text-white',
+    };
+    return map[status || 'Pending'] || 'bg-secondary bg-opacity-10 text-secondary border';
+}
+
+export function getFulfillmentStatusIcon(status?: string | null): string {
+    const map: Record<string, string> = {
+        Pending: 'fa-clock',
+        Acknowledged: 'fa-file-signature',
+        Preparing: 'fa-box-open',
+        Shipped: 'fa-truck-fast',
+        'Partially Delivered': 'fa-boxes-packing',
+        Delivered: 'fa-circle-check',
+    };
+    return map[status || 'Pending'] || 'fa-clock';
 }
 
 export function getMatchStatusBadge(status: string): string {

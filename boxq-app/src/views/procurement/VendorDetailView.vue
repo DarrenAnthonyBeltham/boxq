@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue';
+import { ref, onMounted, computed, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import { useAuthStore } from '../../stores/auth';
+import { useI18n } from '../../i18n';
 import { promptDialog } from '../../composables/useDialog';
 
 interface KycDoc {
@@ -62,10 +63,12 @@ const route = useRoute();
 const router = useRouter();
 const toast = useToast();
 const authStore = useAuthStore();
+const { t } = useI18n();
 const canManage = computed(() => ['admin', 'finance'].includes(authStore.userRole));
 
 const vendor = ref<VendorDetail | null>(null);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const processing = ref(false);
 
 const kycForm = ref({
@@ -85,12 +88,12 @@ const disputeForm = ref({
 
 const fetchVendor = async () => {
     loading.value = true;
+    loadError.value = null;
     try {
         const res = await api.get(`/vendors/${route.params.id}`);
         vendor.value = res.data;
-    } catch {
-        toast.error('Failed to load vendor profile.');
-        router.push('/vendors');
+    } catch (error) {
+        loadError.value = extractApiError(error, t('vendorDetail.loadError'));
     } finally {
         loading.value = false;
     }
@@ -130,7 +133,7 @@ const changeStatus = async (status: string) => {
         toast.success(`Vendor status updated to ${status}.`);
         await fetchVendor();
     } catch (e: unknown) {
-        toast.error(axios.isAxiosError(e) ? (e.response?.data?.message || 'Status update failed.') : 'Status update failed.');
+        toast.error(extractApiError(e, 'Status update failed.'));
     } finally {
         processing.value = false;
     }
@@ -222,6 +225,12 @@ const resolveDispute = async (d: Dispute) => {
     }
 };
 
+watch(() => route.params.id, (nextId, prevId) => {
+    if (nextId && nextId !== prevId) {
+        fetchVendor();
+    }
+});
+
 onMounted(() => fetchVendor());
 </script>
 
@@ -231,12 +240,17 @@ export default { name: 'VendorDetailView' };
 
 <template>
     <MainLayout>
-        <div v-if="loading" class="text-center py-5"><div class="spinner-border text-primary"></div></div>
+        <div v-if="loadError" class="mb-3">
+            <button @click="router.push('/vendors')" class="btn btn-outline-secondary btn-sm">
+                <i class="fa-solid fa-arrow-left me-1" aria-hidden="true"></i> {{ t('vendorDetail.back') }}
+            </button>
+        </div>
 
-        <div v-else-if="vendor">
+        <AsyncState :loading="loading" :error="loadError" @retry="fetchVendor">
+        <div v-if="vendor">
             <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-3">
                 <div class="d-flex align-items-center gap-3">
-                    <button @click="router.push('/vendors')" class="btn btn-outline-secondary" aria-label="Back to vendors">
+                    <button @click="router.push('/vendors')" class="btn btn-outline-secondary" :aria-label="t('vendorDetail.back')">
                         <i class="fa-solid fa-arrow-left" aria-hidden="true"></i>
                     </button>
                     <div>
@@ -255,7 +269,7 @@ export default { name: 'VendorDetailView' };
 
                 <div class="d-flex gap-2 flex-wrap" v-if="canManage">
                     <button @click="refreshScorecard" class="btn btn-outline-dark btn-sm fw-bold" :disabled="processing">
-                        <i class="fa-solid fa-chart-simple me-1"></i>Refresh Scorecard
+                        <i class="fa-solid fa-chart-simple me-1"></i>{{ t('vendorDetail.refreshScorecard') }}
                     </button>
                     <button v-if="vendor.status !== 'preferred'" @click="changeStatus('preferred')" class="btn btn-warning text-dark btn-sm fw-bold" :disabled="processing">
                         <i class="fa-solid fa-star me-1"></i>Mark Preferred
@@ -318,7 +332,7 @@ export default { name: 'VendorDetailView' };
                 <div class="col-lg-7">
                     <div class="card border-0 shadow-sm mb-4">
                         <div class="card-header bg-white py-3 px-4 d-flex justify-content-between align-items-center">
-                            <h6 class="fw-bold mb-0">KYC &amp; Compliance Documents (NPWP / SIUP / NIB / Bank Letter)</h6>
+                            <h6 class="fw-bold mb-0">{{ t('vendorDetail.kycDocuments') }}</h6>
                             <span v-if="vendor.compliance_report?.missing_required?.length" class="badge bg-warning text-dark">
                                 Missing: {{ vendor.compliance_report.missing_required.join(', ') }}
                             </span>
@@ -379,7 +393,7 @@ export default { name: 'VendorDetailView' };
                 <!-- Disputes -->
                 <div class="col-lg-5">
                     <div class="card border-0 shadow-sm">
-                        <div class="card-header bg-white py-3 px-4 fw-bold">Vendor Disputes</div>
+                        <div class="card-header bg-white py-3 px-4 fw-bold">{{ t('vendorDetail.disputes') }}</div>
                         <div class="card-body p-4">
                             <div v-if="canManage" class="bg-light p-3 rounded mb-3">
                                 <div class="row g-2 mb-2">
@@ -420,5 +434,6 @@ export default { name: 'VendorDetailView' };
                 </div>
             </div>
         </div>
+        </AsyncState>
     </MainLayout>
 </template>

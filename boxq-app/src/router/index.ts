@@ -160,6 +160,12 @@ const router = createRouter({
       meta: { requiresAuth: true, roles: ['vendor'] }
     },
     {
+      path: '/vendor/account',
+      name: 'vendor-account',
+      component: Profile,
+      meta: { requiresAuth: true, roles: ['vendor'] }
+    },
+    {
       path: '/:pathMatch(.*)*',
       name: 'not-found',
       component: () => import('../views/NotFoundView.vue')
@@ -179,15 +185,17 @@ router.beforeEach((to, from, next) => {
     } catch {}
   }
 
+  const isSsoCallback = to.path === '/login' && Boolean(to.query.sso_code || to.query.sso_token || to.query.sso_error);
+
   if (to.meta.requiresAuth && !token) {
     next('/login');
-  } else if (to.meta.guest && token) {
+  } else if (to.meta.guest && token && !isSsoCallback) {
     if (userRole === 'vendor') {
         next('/vendor/dashboard');
     } else {
         next('/');
     }
-  } else if (token) {
+  } else if (token && !isSsoCallback) {
     const requiredRoles = Array.isArray(to.meta.roles) ? (to.meta.roles as string[]) : undefined;
 
     if (userRole === 'vendor' && !to.path.startsWith('/vendor/')) {

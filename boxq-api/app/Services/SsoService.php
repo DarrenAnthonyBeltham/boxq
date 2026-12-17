@@ -455,6 +455,10 @@ class SsoService
             throw new DomainException('Failed to fetch Google user profile.');
         }
 
+        if ($userRes->json('email_verified') !== true) {
+            throw new DomainException('Google account email is not verified.');
+        }
+
         return [
             'sub' => (string) ($userRes->json('sub') ?? ''),
             'email' => (string) ($userRes->json('email') ?? ''),

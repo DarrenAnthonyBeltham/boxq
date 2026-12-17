@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
 import { useToast } from 'vue-toastification';
-import api from '../services/api';
+import api, { extractApiError } from '../services/api';
+import { useI18n } from '../i18n';
 
 const props = defineProps<{
     resource: 'vendors' | 'products';
@@ -14,6 +15,7 @@ const emit = defineEmits<{
 }>();
 
 const toast = useToast();
+const { t } = useI18n();
 const csvText = ref('');
 const loading = ref(false);
 const preview = ref<{ valid_count: number; error_count: number; errors: { row: number; message: string }[] } | null>(null);
@@ -43,8 +45,8 @@ const runDryRun = async () => {
     try {
         const res = await api.post(endpoint.value, { csv: csvText.value, dry_run: true });
         preview.value = res.data;
-    } catch {
-        toast.error('CSV preview failed.');
+    } catch (error) {
+        toast.error(extractApiError(error, 'CSV preview failed.'));
     } finally {
         loading.value = false;
     }
@@ -60,8 +62,8 @@ const commitImport = async () => {
         preview.value = null;
         emit('imported');
         emit('close');
-    } catch {
-        toast.error('CSV import failed.');
+    } catch (error) {
+        toast.error(extractApiError(error, 'CSV import failed.'));
     } finally {
         loading.value = false;
     }
@@ -74,33 +76,34 @@ const commitImport = async () => {
         <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
             <div class="modal-content border-0 shadow-lg rounded-4">
                 <div class="modal-header bg-dark text-white">
-                    <h5 class="modal-title fw-bold text-capitalize">Import {{ resource }} from CSV</h5>
-                    <button type="button" class="btn-close btn-close-white" @click="emit('close')"></button>
+                    <h5 class="modal-title fw-bold">{{ t('csv.importTitle', { resource }) }}</h5>
+                    <button type="button" class="btn-close btn-close-white" :aria-label="t('common.close')" @click="emit('close')"></button>
                 </div>
                 <div class="modal-body p-4">
                     <div class="mb-3">
-                        <label class="form-label small fw-bold text-secondary">Upload CSV File</label>
+                        <label class="form-label small fw-bold text-secondary">{{ t('csv.uploadFile') }}</label>
                         <input type="file" accept=".csv,.txt" class="form-control form-control-sm" @change="onFileSelect">
                     </div>
                     <div class="mb-3">
-                        <label class="form-label small fw-bold text-secondary">Or Paste CSV Content</label>
+                        <label class="form-label small fw-bold text-secondary">{{ t('csv.pasteContent') }}</label>
                         <textarea v-model="csvText" class="form-control font-monospace small" rows="6" :placeholder="sampleHeader"></textarea>
                     </div>
 
                     <div v-if="preview" class="alert py-2 small" :class="preview.error_count > 0 ? 'alert-warning' : 'alert-success'">
-                        <strong>Validation Preview:</strong> {{ preview.valid_count }} valid row(s), {{ preview.error_count }} error(s).
+                        <strong>{{ t('csv.validationPreview') }}</strong>
+                        {{ t('csv.previewSummary', { valid: preview.valid_count, errors: preview.error_count }) }}
                         <ul v-if="preview.errors.length" class="mb-0 mt-1">
                             <li v-for="(err, idx) in preview.errors.slice(0, 5)" :key="idx">Row {{ err.row }}: {{ err.message }}</li>
                         </ul>
                     </div>
                 </div>
                 <div class="modal-footer">
-                    <button type="button" class="btn btn-light" @click="emit('close')">Cancel</button>
+                    <button type="button" class="btn btn-light" @click="emit('close')">{{ t('common.cancel') }}</button>
                     <button type="button" class="btn btn-outline-dark fw-bold" :disabled="loading || !csvText.trim()" @click="runDryRun">
-                        Validate Preview
+                        {{ t('csv.validateBtn') }}
                     </button>
                     <button type="button" class="btn btn-dark fw-bold" :disabled="loading || !csvText.trim()" @click="commitImport">
-                        Import Now
+                        {{ t('csv.importBtn') }}
                     </button>
                 </div>
             </div>

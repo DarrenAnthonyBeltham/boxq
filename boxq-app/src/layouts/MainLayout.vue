@@ -6,12 +6,13 @@ import { useAuthStore } from '../stores/auth';
 import { NAV_ITEMS, canAccessRoles } from '../config/navigation';
 import { useI18n } from '../i18n';
 import CommandPalette from '../components/CommandPalette.vue';
-import api from '../services/api';
+import api, { API_ORIGIN } from '../services/api';
 
 interface User {
     name: string;
     role: string;
     department: string;
+    avatar?: string;
 }
 
 interface Notification {
@@ -36,7 +37,15 @@ const currentUser = computed<User>(() => ({
     name: authStore.currentUser?.name || '',
     role: authStore.currentUser?.role || '',
     department: authStore.currentUser?.department || '',
+    avatar: authStore.currentUser?.avatar || '',
 }));
+
+const avatarSrc = computed(() => {
+    if (!currentUser.value.avatar) return '';
+    return currentUser.value.avatar.startsWith('http')
+        ? currentUser.value.avatar
+        : `${API_ORIGIN}${currentUser.value.avatar}`;
+});
 
 const mainNavItems = computed(() =>
     NAV_ITEMS.filter(item => item.section === 'main' && canAccessRoles(currentUser.value.role, item.roles))
@@ -280,7 +289,16 @@ export default { name: 'MainLayout' }
                 <div class="user-menu-container position-relative w-100">
                     <button @click.stop="toggleUserMenu" class="btn btn-dark w-100 border-0 d-flex align-items-center justify-content-between p-3 rounded-3 shadow-sm" type="button" style="background-color: #2b2b40;">
                         <div class="d-flex align-items-center overflow-hidden">
-                            <div class="bg-primary text-white rounded-circle d-flex align-items-center justify-content-center fw-bold me-3 flex-shrink-0" style="width: 38px; height: 38px;">
+                            <img
+                                v-if="avatarSrc"
+                                :src="avatarSrc"
+                                alt="User avatar"
+                                width="38"
+                                height="38"
+                                class="rounded-circle object-fit-cover me-3 flex-shrink-0"
+                                style="width: 38px; height: 38px;"
+                            >
+                            <div v-else class="bg-primary text-white rounded-circle d-flex align-items-center justify-content-center fw-bold me-3 flex-shrink-0" style="width: 38px; height: 38px;">
                                 {{ currentUser.name.charAt(0).toUpperCase() }}
                             </div>
                             <div class="text-start text-truncate">

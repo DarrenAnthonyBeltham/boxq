@@ -23,6 +23,27 @@ class PurchaseOrder extends Model
 
     public const STATUS_CANCELLED = 'Cancelled';
 
+    public const FULFILLMENT_PENDING = 'Pending';
+
+    public const FULFILLMENT_ACKNOWLEDGED = 'Acknowledged';
+
+    public const FULFILLMENT_PREPARING = 'Preparing';
+
+    public const FULFILLMENT_SHIPPED = 'Shipped';
+
+    public const FULFILLMENT_PARTIALLY_DELIVERED = 'Partially Delivered';
+
+    public const FULFILLMENT_DELIVERED = 'Delivered';
+
+    public const FULFILLMENT_STATUSES = [
+        self::FULFILLMENT_PENDING,
+        self::FULFILLMENT_ACKNOWLEDGED,
+        self::FULFILLMENT_PREPARING,
+        self::FULFILLMENT_SHIPPED,
+        self::FULFILLMENT_PARTIALLY_DELIVERED,
+        self::FULFILLMENT_DELIVERED,
+    ];
+
     public const STATUSES = [
         self::STATUS_GENERATED,
         self::STATUS_SENT,
@@ -47,6 +68,14 @@ class PurchaseOrder extends Model
         'department',
         'currency',
         'status',
+        'fulfillment_status',
+        'shipping_carrier',
+        'tracking_number',
+        'expected_delivery_date',
+        'shipped_at',
+        'delivered_at',
+        'fulfillment_notes',
+        'fulfillment_history',
         'subtotal',
         'tax_amount',
         'total_amount',
@@ -79,6 +108,8 @@ class PurchaseOrder extends Model
         'delivery_date' => 'date',
         'sent_at' => 'datetime',
         'acknowledged_at' => 'datetime',
+        'shipped_at' => 'datetime',
+        'delivered_at' => 'datetime',
         'closed_at' => 'datetime',
         'cancelled_at' => 'datetime',
     ];

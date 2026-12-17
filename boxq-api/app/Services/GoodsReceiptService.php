@@ -24,9 +24,15 @@ class GoodsReceiptService
             ? $po->items
             : (is_array($requisition->items) ? $requisition->items : []);
 
-        $existingReceipts = GoodsReceipt::query()
-            ->where('requisition_id', (string) $requisition->getKey())
-            ->get();
+        $existingQuery = GoodsReceipt::query()
+            ->where('requisition_id', (string) $requisition->getKey());
+        if ($po) {
+            $existingQuery->where(function ($q) use ($po) {
+                $q->where('purchase_order_id', (string) $po->getKey())
+                    ->orWhereNull('purchase_order_id');
+            });
+        }
+        $existingReceipts = $existingQuery->get();
 
         $acceptedByLine = [];
         $rejectedByLine = [];
@@ -97,7 +103,11 @@ class GoodsReceiptService
             throw new DomainException('Goods can only be received after a purchase order is created.');
         }
 
-        $po = PurchaseOrder::query()->where('requisition_id', (string) $requisition->getKey())->first();
+        $po = PurchaseOrder::query()
+            ->where('requisition_id', (string) $requisition->getKey())
+            ->where('status', '!=', PurchaseOrder::STATUS_CANCELLED)
+            ->orderBy('created_at', 'desc')
+            ->first();
         $summary = $this->lineReceiptSummary($requisition, $po);
         $summaryById = collect($summary)->keyBy('line_id');
         $summaryByName = collect($summary)->keyBy(fn ($l) => $this->normName((string) $l['name']));
@@ -132,6 +142,7 @@ class GoodsReceiptService
                 throw new DomainException('All ordered quantities have already been fully received.');
             }
         } else {
+            $batchAcceptedByLine = [];
             foreach ($inputItems as $idx => $row) {
                 $lineId = (string) ($row['line_id'] ?? ('line_'.$idx));
                 $name = (string) ($row['name'] ?? '');
@@ -154,10 +165,15 @@ class GoodsReceiptService
                 }
 
                 $accepted = round($received - $rejected - $damaged, 4);
+                $canonicalLineId = (string) $ref['line_id'];
+                $alreadyInBatch = $batchAcceptedByLine[$canonicalLineId] ?? 0.0;
+                $effectiveRemaining = max(0.0, round((float) $ref['remaining_qty'] - $alreadyInBatch, 4));
 
-                if ($accepted > $ref['remaining_qty'] + 0.0001) {
-                    throw new DomainException("Accepted quantity ({$accepted}) exceeds remaining open quantity ({$ref['remaining_qty']}) for {$ref['name']}.");
+                if ($accepted > $effectiveRemaining + 0.0001) {
+                    throw new DomainException("Accepted quantity ({$accepted}) exceeds remaining open quantity ({$effectiveRemaining}) for {$ref['name']}.");
                 }
+
+                $batchAcceptedByLine[$canonicalLineId] = round($alreadyInBatch + $accepted, 4);
 
                 if ($rejected > 0 || $damaged > 0) {
                     $hasDiscrepancy = true;
@@ -208,6 +224,17 @@ class GoodsReceiptService
             : ($allComplete ? GoodsReceipt::STATUS_COMPLETE : GoodsReceipt::STATUS_PARTIAL);
         $receipt->save();
 
+        $nextFulfillment = $allComplete
+            ? PurchaseOrder::FULFILLMENT_DELIVERED
+            : ($totalAccepted > 0 ? PurchaseOrder::FULFILLMENT_PARTIALLY_DELIVERED : null);
+
+        $grnHistoryEntry = $nextFulfillment ? [
+            'status' => $nextFulfillment,
+            'actor' => $actor->name,
+            'notes' => "GRN {$receipt->grn_number} recorded ({$receipt->status}).",
+            'timestamp' => now()->toISOString(),
+        ] : null;
+
         if ($po) {
             $poItems = is_array($po->items) ? $po->items : [];
             $acceptedLookup = collect($updatedSummary)->keyBy('line_id');
@@ -220,8 +247,15 @@ class GoodsReceiptService
             $po->items = $poItems;
             if ($allComplete) {
                 $po->status = PurchaseOrder::STATUS_RECEIVED;
+                $po->delivered_at = now();
             } elseif ($totalAccepted > 0) {
                 $po->status = PurchaseOrder::STATUS_PARTIALLY_RECEIVED;
+            }
+            if ($nextFulfillment) {
+                $po->fulfillment_status = $nextFulfillment;
+                $history = is_array($po->fulfillment_history) ? $po->fulfillment_history : [];
+                $history[] = $grnHistoryEntry;
+                $po->fulfillment_history = $history;
             }
             $po->save();
         }
@@ -229,6 +263,13 @@ class GoodsReceiptService
         if ($allComplete) {
             $requisition->status = Requisition::STATUS_RECEIVED;
             $requisition->received_at = now();
+            $requisition->delivered_at = now();
+        }
+        if ($nextFulfillment) {
+            $requisition->fulfillment_status = $nextFulfillment;
+            $reqHistory = is_array($requisition->fulfillment_history) ? $requisition->fulfillment_history : [];
+            $reqHistory[] = $grnHistoryEntry;
+            $requisition->fulfillment_history = $reqHistory;
         }
         if ($notes !== '') {
             $requisition->reason = $notes;

@@ -1,12 +1,17 @@
 import { describe, it, expect } from 'vitest';
+import { AxiosError, AxiosHeaders } from 'axios';
 import {
+    FULFILLMENT_STATUSES,
     formatMoney,
     formatShortId,
     getBatchStatusBadge,
+    getFulfillmentStatusBadge,
+    getFulfillmentStatusIcon,
     getMatchStatusBadge,
     getPoStatusBadge,
     getRequisitionStatusBadge,
 } from '../utils/formatting';
+import { extractApiError } from '../services/api';
 import { closeDialog, confirmDialog, dialogState, promptDialog } from '../composables/useDialog';
 
 describe('formatting utilities', () => {
@@ -22,7 +27,7 @@ describe('formatting utilities', () => {
         expect(formatMoney(15500000, 'IDR')).toMatch(/^Rp15[.,]500[.,]000$/);
     });
 
-    it('maps requisition, PO, 3-way match, and batch statuses to canonical Bootstrap badges', () => {
+    it('maps requisition, PO, 3-way match, batch, and fulfillment statuses to canonical badges and icons', () => {
         expect(getRequisitionStatusBadge('Draft')).toContain('bg-secondary');
         expect(getRequisitionStatusBadge('Approved')).toContain('bg-success');
         expect(getRequisitionStatusBadge('Rejected')).toContain('bg-danger');
@@ -31,6 +36,50 @@ describe('formatting utilities', () => {
         expect(getMatchStatusBadge('exception')).toContain('bg-danger');
         expect(getMatchStatusBadge('matched')).toContain('bg-success');
         expect(getBatchStatusBadge('partially_failed')).toContain('bg-danger');
+
+        expect(FULFILLMENT_STATUSES).toEqual([
+            'Pending',
+            'Acknowledged',
+            'Preparing',
+            'Shipped',
+            'Partially Delivered',
+            'Delivered',
+        ]);
+        expect(getFulfillmentStatusBadge('Pending')).toContain('bg-secondary');
+        expect(getFulfillmentStatusBadge('Preparing')).toContain('bg-warning');
+        expect(getFulfillmentStatusBadge('Shipped')).toContain('bg-info');
+        expect(getFulfillmentStatusBadge('Delivered')).toContain('bg-success');
+        expect(getFulfillmentStatusIcon('Shipped')).toContain('fa-truck-fast');
+        expect(getFulfillmentStatusIcon('Delivered')).toContain('fa-circle-check');
+    });
+});
+
+describe('extractApiError helper', () => {
+    it('extracts message from Axios response payload', () => {
+        const err = new AxiosError('Request failed', '422', undefined, undefined, {
+            status: 422,
+            statusText: 'Unprocessable Entity',
+            headers: {},
+            config: { headers: new AxiosHeaders() },
+            data: { message: 'Tracking number is required when shipped.' },
+        });
+        expect(extractApiError(err, 'Fallback')).toBe('Tracking number is required when shipped.');
+    });
+
+    it('extracts first validation error when response.data.errors is present', () => {
+        const err = new AxiosError('Validation failed', '422', undefined, undefined, {
+            status: 422,
+            statusText: 'Unprocessable Entity',
+            headers: {},
+            config: { headers: new AxiosHeaders() },
+            data: { errors: { shipping_carrier: ['Shipping carrier is required.'] } },
+        });
+        expect(extractApiError(err, 'Fallback')).toBe('Shipping carrier is required.');
+    });
+
+    it('falls back gracefully for generic or unknown errors', () => {
+        expect(extractApiError(new Error('Network down'), 'Fallback')).toBe('Network down');
+        expect(extractApiError(null, 'Fallback')).toBe('Fallback');
     });
 });
 

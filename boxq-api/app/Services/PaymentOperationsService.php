@@ -8,10 +8,13 @@ use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\PaymentBatch;
 use App\Models\Requisition;
+use App\Models\SavingsRecord;
 use App\Models\User;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Carbon\Carbon;
 use DomainException;
+use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
@@ -21,7 +24,8 @@ class PaymentOperationsService
         private readonly DocumentNumberService $numbers,
         private readonly PaymentService $payments,
         private readonly CashFlowForecastCalculator $forecast,
-        private readonly BudgetService $budgets
+        private readonly BudgetService $budgets,
+        private readonly WebhookDispatcher $webhooks
     ) {}
 
     /**
@@ -31,6 +35,14 @@ class PaymentOperationsService
      */
     public function schedule(Requisition $requisition, User $actor, array $data): Payment
     {
+        if (! in_array($requisition->status, [
+            Requisition::STATUS_RECEIVED,
+            Requisition::STATUS_PARTIALLY_PAID,
+            Requisition::STATUS_PAYMENT_FAILED,
+        ], true)) {
+            throw new DomainException('Payments can only be scheduled after goods receipt is confirmed.');
+        }
+
         $amount = round((float) ($data['amount'] ?? 0), 2);
         if ($amount <= 0) {
             throw new DomainException('Payment amount must be greater than zero.');
@@ -40,6 +52,10 @@ class PaymentOperationsService
             ? Invoice::query()->findOrFail($data['invoice_id'])
             : Invoice::query()->where('requisition_id', (string) $requisition->getKey())->orderBy('created_at', 'desc')->first();
 
+        if ($invoice && (string) $invoice->requisition_id !== (string) $requisition->getKey()) {
+            throw new DomainException('Selected invoice does not belong to this requisition.');
+        }
+
         if ($invoice && (bool) config('boxq.matching.enforce_on_payment', true) && ! $invoice->isPayable()) {
             throw new DomainException('Invoice has a 3-way match exception and requires Finance Director override before scheduling payment.');
         }
@@ -48,15 +64,25 @@ class PaymentOperationsService
         $fxRate = max(1.0, (float) ($requisition->exchange_rate ?: config('boxq.currency.default_idr_rate', 15500)));
         $amountIdr = $currency === 'USD' ? round($amount * $fxRate, 2) : $amount;
 
-        $remaining = $requisition->remainingIdr();
+        $alreadyScheduledIdr = 0.0;
+        $openPayments = Payment::query()
+            ->where('requisition_id', (string) $requisition->getKey())
+            ->whereIn('status', [Payment::STATUS_SCHEDULED, Payment::STATUS_PENDING, Payment::STATUS_PROCESSING])
+            ->get();
+        foreach ($openPayments as $op) {
+            $opCurr = strtoupper((string) ($op->currency ?: 'IDR'));
+            $alreadyScheduledIdr += $opCurr === 'USD' ? round((float) $op->amount * $fxRate, 2) : (float) $op->amount;
+        }
+
+        $remaining = max(0.0, round($requisition->remainingIdr() - $alreadyScheduledIdr, 2));
         $tolerance = max(0, (float) config('boxq.payments.tolerance', 1.0));
 
         if ($remaining <= 0) {
-            throw new DomainException('This requisition has no outstanding balance to schedule.');
+            throw new DomainException('This requisition has no unscheduled balance remaining.');
         }
 
         if ($amountIdr > $remaining + $tolerance) {
-            throw new DomainException('Scheduled amount exceeds remaining balance of Rp'.number_format($remaining, 0, ',', '.'));
+            throw new DomainException('Scheduled amount exceeds remaining unscheduled balance of Rp'.number_format($remaining, 0, ',', '.'));
         }
 
         $externalId = 'sched_'.$requisition->getKey().'_'.Str::uuid();
@@ -92,10 +118,16 @@ class PaymentOperationsService
         $payments = Payment::query()
             ->whereIn('_id', $paymentIds)
             ->whereIn('status', [Payment::STATUS_SCHEDULED, Payment::STATUS_FAILED])
+            ->whereNull('batch_id')
             ->get();
 
         if ($payments->isEmpty()) {
-            throw new DomainException('No eligible scheduled or failed payments were found for this batch.');
+            throw new DomainException('No eligible unbatched scheduled or failed payments were found for this batch.');
+        }
+
+        $currencies = $payments->map(fn (Payment $p) => strtoupper((string) ($p->currency ?: 'IDR')))->unique()->values();
+        if ($currencies->count() > 1) {
+            throw new DomainException('All payments in a batch must share the same currency (cannot mix '.$currencies->implode(' and ').').');
         }
 
         $batchNumber = $this->numbers->next('payment_batch', 'PAYB');
@@ -104,7 +136,7 @@ class PaymentOperationsService
 
         $batch = PaymentBatch::create([
             'batch_number' => $batchNumber,
-            'currency' => (string) ($payments->first()->currency ?: 'IDR'),
+            'currency' => (string) ($currencies->first() ?: 'IDR'),
             'total_amount' => $totalAmount,
             'payment_count' => count($ids),
             'status' => PaymentBatch::STATUS_DRAFT,
@@ -126,6 +158,16 @@ class PaymentOperationsService
             throw new DomainException('Only draft payment batches can be approved.');
         }
 
+        $hasOtherApprovers = User::query()
+            ->whereIn('role', [User::ROLE_ADMIN, User::ROLE_FINANCE, User::ROLE_VP])
+            ->where('is_active', '!=', false)
+            ->where('_id', '!=', $actor->getKey())
+            ->exists();
+
+        if ((string) $batch->created_by === (string) $actor->getKey() && $hasOtherApprovers) {
+            throw new DomainException('Segregation of duties: the creator of a payment batch cannot approve it.');
+        }
+
         $batch->status = PaymentBatch::STATUS_APPROVED;
         $batch->approved_by = (string) $actor->getKey();
         $batch->approved_by_name = $actor->name;
@@ -137,52 +179,91 @@ class PaymentOperationsService
 
     public function executeBatch(PaymentBatch $batch, User $actor): PaymentBatch
     {
-        if (! in_array($batch->status, [PaymentBatch::STATUS_APPROVED, PaymentBatch::STATUS_PARTIALLY_FAILED], true)) {
-            throw new DomainException('Payment batch must be approved before execution.');
+        try {
+            return Cache::lock('boxq:batch:'.$batch->getKey(), 30)->block(5, function () use ($batch, $actor) {
+                $batch->refresh();
+
+                if (! in_array($batch->status, [PaymentBatch::STATUS_APPROVED, PaymentBatch::STATUS_PARTIALLY_FAILED], true)) {
+                    throw new DomainException('Payment batch must be approved before execution.');
+                }
+
+                $claimed = PaymentBatch::query()
+                    ->where('_id', $batch->getKey())
+                    ->whereIn('status', [PaymentBatch::STATUS_APPROVED, PaymentBatch::STATUS_PARTIALLY_FAILED])
+                    ->update([
+                        'status' => PaymentBatch::STATUS_PROCESSING,
+                        'executed_at' => now(),
+                    ]);
+
+                if (! $claimed) {
+                    throw new DomainException('Payment batch is already being executed.');
+                }
+
+                $batch->refresh();
+
+                $payments = Payment::query()
+                    ->where('batch_id', (string) $batch->getKey())
+                    ->whereIn('status', [Payment::STATUS_SCHEDULED, Payment::STATUS_FAILED])
+                    ->get();
+
+                $failedCount = 0;
+                $processingCount = 0;
+
+                foreach ($payments as $payment) {
+                    $requisition = Requisition::query()->find($payment->requisition_id);
+                    if (! $requisition) {
+                        $payment->update(['status' => Payment::STATUS_FAILED, 'failure_reason' => 'Requisition not found.']);
+                        $failedCount++;
+
+                        continue;
+                    }
+
+                    if ($payment->payment_method === 'manual' || $payment->payment_method === 'bank_transfer') {
+                        try {
+                            $this->completeManualPayment($payment, $requisition, $actor, $batch->batch_number);
+                        } catch (DomainException $e) {
+                            $payment->update(['status' => Payment::STATUS_FAILED, 'failure_reason' => $e->getMessage()]);
+                            $failedCount++;
+                        }
+
+                        continue;
+                    }
+
+                    if (! (bool) config('boxq.payments.enabled')) {
+                        $payment->update([
+                            'status' => Payment::STATUS_FAILED,
+                            'failure_reason' => 'Xendit payment gateway is disabled (BOXQ_PAYMENTS_ENABLED=false).',
+                        ]);
+                        $failedCount++;
+
+                        continue;
+                    }
+
+                    try {
+                        $fxRate = max(1.0, (float) ($requisition->exchange_rate ?: config('boxq.currency.default_idr_rate', 15500)));
+                        $amountIdr = strtoupper((string) $payment->currency) === 'USD'
+                            ? round((float) $payment->amount * $fxRate, 2)
+                            : (float) $payment->amount;
+                        $this->payments->initiate($requisition, $actor, $amountIdr, "Batch {$batch->batch_number}", $payment);
+                        $processingCount++;
+                    } catch (DomainException $e) {
+                        $payment->update(['status' => Payment::STATUS_FAILED, 'failure_reason' => $e->getMessage()]);
+                        $failedCount++;
+                    }
+                }
+
+                $batch->status = match (true) {
+                    $failedCount > 0 => PaymentBatch::STATUS_PARTIALLY_FAILED,
+                    $processingCount > 0 => PaymentBatch::STATUS_PROCESSING,
+                    default => PaymentBatch::STATUS_COMPLETED,
+                };
+                $batch->save();
+
+                return $batch;
+            });
+        } catch (LockTimeoutException) {
+            throw new DomainException('Another execution is already in progress for this payment batch.');
         }
-
-        $batch->status = PaymentBatch::STATUS_PROCESSING;
-        $batch->executed_at = now();
-        $batch->save();
-
-        $payments = Payment::query()
-            ->where('batch_id', (string) $batch->getKey())
-            ->whereIn('status', [Payment::STATUS_SCHEDULED, Payment::STATUS_FAILED])
-            ->get();
-
-        $failedCount = 0;
-
-        foreach ($payments as $payment) {
-            $requisition = Requisition::query()->find($payment->requisition_id);
-            if (! $requisition) {
-                $payment->update(['status' => Payment::STATUS_FAILED, 'failure_reason' => 'Requisition not found.']);
-                $failedCount++;
-
-                continue;
-            }
-
-            if ($payment->payment_method === 'manual' || $payment->payment_method === 'bank_transfer' || ! (bool) config('boxq.payments.enabled')) {
-                $this->completeManualPayment($payment, $requisition, $actor, $batch->batch_number);
-
-                continue;
-            }
-
-            try {
-                $fxRate = max(1.0, (float) ($requisition->exchange_rate ?: config('boxq.currency.default_idr_rate', 15500)));
-                $amountIdr = strtoupper((string) $payment->currency) === 'USD'
-                    ? round((float) $payment->amount * $fxRate, 2)
-                    : (float) $payment->amount;
-                $this->payments->initiate($requisition, $actor, $amountIdr, "Batch {$batch->batch_number}", $payment);
-            } catch (DomainException $e) {
-                $payment->update(['status' => Payment::STATUS_FAILED, 'failure_reason' => $e->getMessage()]);
-                $failedCount++;
-            }
-        }
-
-        $batch->status = $failedCount > 0 ? PaymentBatch::STATUS_PARTIALLY_FAILED : PaymentBatch::STATUS_COMPLETED;
-        $batch->save();
-
-        return $batch;
     }
 
     public function retry(Payment $failedPayment, User $actor): Payment
@@ -192,17 +273,25 @@ class PaymentOperationsService
         }
 
         $requisition = Requisition::query()->findOrFail($failedPayment->requisition_id);
+        $fxRate = max(1.0, (float) ($requisition->exchange_rate ?: config('boxq.currency.default_idr_rate', 15500)));
+        $amountIdr = strtoupper((string) ($failedPayment->currency ?: 'IDR')) === 'USD'
+            ? round((float) $failedPayment->amount * $fxRate, 2)
+            : (float) $failedPayment->amount;
 
         if ((bool) config('boxq.payments.enabled') && $failedPayment->payment_method === 'xendit') {
             $newPayment = $this->payments->initiate(
                 $requisition,
                 $actor,
-                (float) $failedPayment->amount,
+                $amountIdr,
                 'Retry of payment '.$failedPayment->external_id
             );
             $newPayment->parent_payment_id = (string) $failedPayment->getKey();
             $newPayment->retry_count = ((int) ($failedPayment->retry_count ?? 0)) + 1;
+            $newPayment->invoice_id = $failedPayment->invoice_id;
             $newPayment->save();
+
+            $failedPayment->status = 'superseded';
+            $failedPayment->save();
 
             return $newPayment;
         }
@@ -226,6 +315,9 @@ class PaymentOperationsService
             'retry_count' => ((int) ($failedPayment->retry_count ?? 0)) + 1,
             'created_by' => (string) $actor->getKey(),
         ]);
+
+        $failedPayment->status = 'superseded';
+        $failedPayment->save();
 
         return $retried;
     }
@@ -297,6 +389,25 @@ class PaymentOperationsService
 
     public function reconcileLine(BankStatementLine $line, Payment $payment, User $actor): BankStatementLine
     {
+        if ($line->status !== BankStatementLine::STATUS_UNMATCHED) {
+            throw new DomainException('This bank statement line has already been reconciled.');
+        }
+
+        if ($payment->status !== Payment::STATUS_COMPLETED) {
+            throw new DomainException('Only completed payments can be matched against a bank statement line.');
+        }
+
+        $lineCurrency = strtoupper((string) ($line->currency ?: 'IDR'));
+        $paymentCurrency = strtoupper((string) ($payment->currency ?: 'IDR'));
+        if ($lineCurrency !== $paymentCurrency) {
+            throw new DomainException("Currency mismatch: statement line is {$lineCurrency} but payment is {$paymentCurrency}.");
+        }
+
+        $tolerance = $lineCurrency === 'USD' ? 0.05 : max(1.0, (float) config('boxq.payments.tolerance', 1.0));
+        if (abs((float) $line->amount - (float) $payment->amount) > $tolerance) {
+            throw new DomainException('Bank statement line amount does not match the payment amount.');
+        }
+
         $line->matched_payment_id = (string) $payment->getKey();
         $line->matched_by = $actor->name;
         $line->matched_at = now();
@@ -375,17 +486,22 @@ class PaymentOperationsService
 
     private function completeManualPayment(Payment $payment, Requisition $requisition, User $actor, string $ref): void
     {
-        $payment->status = Payment::STATUS_COMPLETED;
-        $payment->reference_number = $ref;
-        $payment->paid_at = now();
-        $payment->save();
-
         $tolerance = max(0, (float) config('boxq.payments.tolerance', 1.0));
         $fxRate = max(1.0, (float) ($requisition->exchange_rate ?: config('boxq.currency.default_idr_rate', 15500)));
         $paymentCurrency = strtoupper((string) ($payment->currency ?: 'IDR'));
         $amountIdr = $paymentCurrency === 'USD'
             ? round((float) $payment->amount * $fxRate, 2)
             : round((float) $payment->amount, 2);
+
+        $remainingIdr = $requisition->remainingIdr();
+        if ($remainingIdr <= 0 || $amountIdr > $remainingIdr + $tolerance) {
+            throw new DomainException('Payment amount exceeds remaining balance for this requisition.');
+        }
+
+        $payment->status = Payment::STATUS_COMPLETED;
+        $payment->reference_number = $ref;
+        $payment->paid_at = now();
+        $payment->save();
 
         $requisition->amount_paid = round((float) $requisition->amount_paid + $amountIdr, 2);
         $requisition->paid_by = $actor->name;
@@ -397,7 +513,22 @@ class PaymentOperationsService
 
         if ($requisition->status === Requisition::STATUS_PAID) {
             $this->budgets->consume($requisition);
+            $actualPaidUsd = round(((float) $requisition->amount_paid) / $fxRate, 2);
+            foreach (SavingsRecord::query()->where('requisition_id', (string) $requisition->getKey())->get() as $record) {
+                $record->actual_paid_usd = $actualPaidUsd;
+                $record->realized_savings_usd = round(max(0.0, (float) $record->baseline_amount_usd - $actualPaidUsd), 2);
+                $record->save();
+            }
         }
+
+        $this->webhooks->dispatchEvent('payment.completed', [
+            'requisition_id' => (string) $requisition->getKey(),
+            'payment_id' => (string) $payment->getKey(),
+            'amount' => (float) $payment->amount,
+            'currency' => $paymentCurrency,
+            'reference' => $ref,
+            'summary' => "Manual payment completed ({$paymentCurrency} {$payment->amount}) via batch {$ref}.",
+        ]);
 
         if ($payment->invoice_id && ($invoice = Invoice::query()->find($payment->invoice_id))) {
             $invCurrency = strtoupper((string) ($invoice->currency ?: 'USD'));

@@ -23,7 +23,8 @@ class ThreeWayMatchEvaluator
         float $poTotal,
         float $invoiceTotal,
         array $tolerances = [],
-        array $duplicateFlags = []
+        array $duplicateFlags = [],
+        array $priorInvoicedByKey = []
     ): array {
         $priceTolPct = max(0.0, (float) ($tolerances['price_tolerance_pct'] ?? 2.0));
         $qtyTolPct = max(0.0, (float) ($tolerances['qty_tolerance_pct'] ?? 0.0));
@@ -84,25 +85,31 @@ class ThreeWayMatchEvaluator
             $grnQty = (float) ($grnAcceptedByKey[$poLine['line_id']]
                 ?? $grnAcceptedByKey[$this->normName($poLine['name'])]
                 ?? 0.0);
+            $priorInvoicedQty = (float) ($priorInvoicedByKey[$poLine['line_id']]
+                ?? $priorInvoicedByKey[$this->normName($poLine['name'])]
+                ?? 0.0);
+            $cumulativeInvQty = round($invQty + $priorInvoicedQty, 4);
 
             $issues = [];
             $lineStatus = 'matched';
 
-            // Quantity check against GRN accepted qty and PO ordered qty
+            // Quantity check against GRN accepted qty and PO ordered qty (accounting for prior invoices)
             $maxAllowedByGrn = $grnQty * (1 + ($qtyTolPct / 100.0));
             $maxAllowedByPo = $poLine['qty'] * (1 + ($qtyTolPct / 100.0));
-            $qtyVariance = round($invQty - $grnQty, 4);
+            $qtyVariance = round($cumulativeInvQty - $grnQty, 4);
 
             if ($grnQty <= 0 && $invQty > 0) {
                 $issues[] = 'No accepted Goods Receipt (GRN) quantity on file for this line.';
                 $lineStatus = 'exception';
-            } elseif ($invQty > $maxAllowedByGrn + 0.0001) {
-                $issues[] = "Invoiced qty ({$invQty}) exceeds accepted GRN qty ({$grnQty}).";
+            } elseif ($cumulativeInvQty > $maxAllowedByGrn + 0.0001) {
+                $issues[] = $priorInvoicedQty > 0
+                    ? "Cumulative invoiced qty ({$cumulativeInvQty}) exceeds accepted GRN qty ({$grnQty})."
+                    : "Invoiced qty ({$invQty}) exceeds accepted GRN qty ({$grnQty}).";
                 $lineStatus = 'exception';
-            } elseif ($invQty > $maxAllowedByPo + 0.0001) {
-                $issues[] = "Invoiced qty ({$invQty}) exceeds PO ordered qty ({$poLine['qty']}).";
+            } elseif ($cumulativeInvQty > $maxAllowedByPo + 0.0001) {
+                $issues[] = "Cumulative invoiced qty ({$cumulativeInvQty}) exceeds PO ordered qty ({$poLine['qty']}).";
                 $lineStatus = 'exception';
-            } elseif ($invQty > $grnQty) {
+            } elseif ($cumulativeInvQty > $grnQty) {
                 $issues[] = 'Quantity variance within tolerance.';
                 $lineStatus = 'tolerance';
             }
@@ -150,9 +157,11 @@ class ThreeWayMatchEvaluator
         $totalVariancePct = $poTotal > 0 ? round((abs($totalVariance) / $poTotal) * 100, 2) : 0.0;
         $headerIssues = [];
 
-        if ($totalVariance > $amountTol && $totalVariancePct > $priceTolPct) {
-            $hasException = true;
-            $headerIssues[] = "Invoice total exceeds PO total by {$totalVariance} ({$totalVariancePct}%).";
+        if ($totalVariance > $amountTol || $totalVariancePct > $priceTolPct) {
+            if ($totalVariance > 0.01) {
+                $hasException = true;
+                $headerIssues[] = "Invoice total exceeds PO total by {$totalVariance} ({$totalVariancePct}%).";
+            }
         } elseif ($totalVariance > 0.01) {
             $hasTolerance = true;
             $headerIssues[] = "Invoice total differs by {$totalVariance} (within tolerance).";

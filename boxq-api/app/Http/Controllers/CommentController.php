@@ -12,8 +12,12 @@ use Illuminate\Http\Request;
 
 class CommentController extends Controller
 {
-    public function index(Requisition $requisition): JsonResponse
+    public function index(Request $request, Requisition $requisition): JsonResponse
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         $this->authorize('view', $requisition);
 
         $comments = Comment::query()
@@ -26,6 +30,10 @@ class CommentController extends Controller
 
     public function store(Request $request, Requisition $requisition): JsonResponse
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         $this->authorize('view', $requisition);
 
         $validated = $request->validate([
@@ -92,8 +100,12 @@ class CommentController extends Controller
         return response()->json($comment, 201);
     }
 
-    public function mentionableUsers(): JsonResponse
+    public function mentionableUsers(Request $request): JsonResponse
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         $users = User::query()
             ->where('is_active', '!=', false)
             ->where('role', '!=', User::ROLE_VENDOR)

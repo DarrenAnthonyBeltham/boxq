@@ -2,11 +2,11 @@
 import { ref, reactive, computed, onMounted, watch } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
 import { useI18n } from '../../i18n';
 import { promptDialog } from '../../composables/useDialog';
+import { formatMoney } from '../../utils/formatting';
 
 interface Product {
     _id?: string;
@@ -31,8 +31,9 @@ const router = useRouter();
 const route = useRoute();
 const toast = useToast();
 const { t } = useI18n();
-const draftId = route.query.id as string | undefined;
-const cloneId = route.query.clone_id as string | undefined;
+const draftId = computed(() => route.query.id as string | undefined);
+const cloneId = computed(() => route.query.clone_id as string | undefined);
+const prefillProductId = computed(() => route.query.product_id as string | undefined);
 
 interface PurchaseTemplate {
     id?: string;
@@ -61,6 +62,11 @@ const selectedTemplateId = ref('');
 const vendorRecs = ref<VendorRecommendation[]>([]);
 const loadingVendorRecs = ref(false);
 const showVendorRecs = ref(false);
+const contractPriceCheck = ref<{
+    has_violations: boolean;
+    total_potential_savings: number;
+    lines: { name: string; has_contract: boolean; violation: boolean; agreed_unit_price?: number; requested_unit_price?: number; vendor_name?: string; contract_number?: string }[];
+} | null>(null);
 const showRecurringModal = ref(false);
 const isSavingRecurring = ref(false);
 const defaultIdrRate = ref(15500);
@@ -131,16 +137,128 @@ watch(() => form.category, () => {
     refreshBudget();
 });
 
+const resetFormToDefaults = () => {
+    form.category = 'General';
+    form.justification = '';
+    form.currency = 'USD';
+    form.exchange_rate = defaultIdrRate.value;
+    form.has_tax = true;
+    form.items = [{ productId: '', name: '', price: 0, qty: 1, isCustom: false }];
+    form.cost_centers = [{ department: currentUser.value.department !== 'Loading...' ? currentUser.value.department : 'Engineering', percentage: 100 }];
+    attachmentFile.value = null;
+    contractPriceCheck.value = null;
+    errorMessage.value = '';
+};
+
+const loadRouteTarget = async () => {
+    resetFormToDefaults();
+    const targetId = draftId.value || cloneId.value;
+    if (targetId) {
+        try {
+            const targetResponse = await api.get(`/requisitions/${targetId}`);
+            const targetData = targetResponse.data;
+
+            form.category = targetData.category || 'General';
+            form.justification = targetData.justification || '';
+            form.currency = targetData.currency || 'USD';
+            form.exchange_rate = Number(targetData.exchange_rate) > 0 ? Number(targetData.exchange_rate) : defaultIdrRate.value;
+            form.has_tax = targetData.has_tax !== undefined ? targetData.has_tax : true;
+
+            if (targetData.items && targetData.items.length > 0) {
+                form.items = targetData.items.map((item: DraftItem) => {
+                    const matchedProduct = products.value.find(p => p.name === item.name);
+                    return {
+                        productId: matchedProduct ? (matchedProduct._id || matchedProduct.id || 'custom') : 'custom',
+                        name: item.name || '',
+                        price: item.price || 0,
+                        qty: item.qty || 1,
+                        isCustom: !matchedProduct
+                    };
+                });
+            }
+
+            if (targetData.cost_centers && targetData.cost_centers.length > 0) {
+                form.cost_centers = targetData.cost_centers.map((cc: CostCenter) => ({
+                    department: cc.department || 'Engineering',
+                    percentage: Number(cc.percentage) || 0
+                }));
+            }
+        } catch (error) {
+            toast.error(extractApiError(error, 'Failed to load requisition data.'));
+        }
+        return;
+    }
+
+    if (prefillProductId.value && products.value.length > 0) {
+        const matched = products.value.find(p => (p._id || p.id) === prefillProductId.value);
+        if (matched) {
+            form.items = [{
+                productId: matched._id || matched.id || '',
+                name: matched.name,
+                price: matched.price,
+                qty: 1,
+                isCustom: false,
+            }];
+        }
+    }
+};
+
+watch([draftId, cloneId, prefillProductId], () => {
+    loadRouteTarget();
+});
+
+watch(() => form.currency, (nextCurr, prevCurr) => {
+    if (!prevCurr || nextCurr === prevCurr) return;
+    const rate = Math.max(1, Number(defaultIdrRate.value) || 15500);
+    form.items.forEach((item) => {
+        if (!item.isCustom && item.productId && item.productId !== 'custom') {
+            const product = products.value.find(p => p._id === item.productId || p.id === item.productId);
+            if (product) {
+                item.price = nextCurr === 'IDR'
+                    ? Math.round(product.price * rate)
+                    : product.price;
+            }
+        }
+    });
+});
+
+let priceCheckTimer: ReturnType<typeof setTimeout> | null = null;
+watch(() => form.items.map(i => `${i.name}:${i.price}:${i.qty}`).join('|'), () => {
+    if (priceCheckTimer) clearTimeout(priceCheckTimer);
+    const validItems = form.items
+        .filter(i => i.name.trim() && Number(i.price) > 0 && Number(i.qty) > 0)
+        .map(i => {
+            const product = products.value.find(p => p._id === i.productId || p.id === i.productId);
+            return { name: i.name.trim(), sku: product?.sku, qty: Number(i.qty), price: Number(i.price) };
+        });
+    if (validItems.length === 0) {
+        contractPriceCheck.value = null;
+        return;
+    }
+    priceCheckTimer = setTimeout(async () => {
+        try {
+            const res = await api.post('/contracts/check-prices', { items: validItems });
+            contractPriceCheck.value = res.data;
+        } catch {
+            // Optional advisory banner; ignore errors silently.
+        }
+    }, 500);
+});
+
 onMounted(async () => {
     const userData = localStorage.getItem('user');
     if (userData) {
-        const user = JSON.parse(userData);
-        currentUser.value.name = user.name || 'Unknown';
-        currentUser.value.department = user.department || 'Unknown';
-        form.cost_centers.push({ 
-            department: user.department || 'Engineering', 
-            percentage: 100 
-        });
+        try {
+            const user = JSON.parse(userData);
+            currentUser.value.name = user.name || 'Unknown';
+            currentUser.value.department = user.department || 'Unknown';
+            form.cost_centers = [{
+                department: user.department || 'Engineering',
+                percentage: 100
+            }];
+        } catch {
+            form.cost_centers = [{ department: 'Engineering', percentage: 100 }];
+        }
     }
 
     try {
@@ -160,38 +278,7 @@ onMounted(async () => {
         products.value = Array.isArray(productResponse.data) ? productResponse.data : (productResponse.data.data || []);
         templates.value = tplResponse.data || [];
 
-        const targetId = draftId || cloneId;
-
-        if (targetId) {
-            const targetResponse = await api.get(`/requisitions/${targetId}`);
-            const targetData = targetResponse.data;
-            
-            form.category = targetData.category || 'General';
-            form.justification = targetData.justification || '';
-            form.currency = targetData.currency || 'USD';
-            form.exchange_rate = Number(targetData.exchange_rate) > 0 ? Number(targetData.exchange_rate) : defaultIdrRate.value;
-            form.has_tax = targetData.has_tax !== undefined ? targetData.has_tax : true;
-            
-            if (targetData.items && targetData.items.length > 0) {
-                form.items = targetData.items.map((item: DraftItem) => {
-                    const matchedProduct = products.value.find(p => p.name === item.name);
-                    return {
-                        productId: matchedProduct ? (matchedProduct._id || matchedProduct.id) : 'custom',
-                        name: item.name || '',
-                        price: item.price || 0,
-                        qty: item.qty || 1,
-                        isCustom: !matchedProduct
-                    };
-                });
-            }
-
-            if (targetData.cost_centers && targetData.cost_centers.length > 0) {
-                form.cost_centers = targetData.cost_centers.map((cc: CostCenter) => ({
-                    department: cc.department || 'Engineering',
-                    percentage: Number(cc.percentage) || 0
-                }));
-            }
-        }
+        await loadRouteTarget();
     } catch (error) {
         console.error("Error loading initial data", error);
     }
@@ -213,7 +300,8 @@ const handleProductSelect = (index: number) => {
     
     if (product) {
         item.name = product.name;
-        item.price = product.price;
+        const rate = Math.max(1, Number(defaultIdrRate.value) || 15500);
+        item.price = form.currency === 'IDR' ? Math.round(product.price * rate) : product.price;
     }
 };
 
@@ -416,9 +504,9 @@ const submitRequest = async (targetStatus: 'Pending' | 'Draft') => {
             formData.append('attachment', attachmentFile.value);
         }
 
-        if (draftId) {
+        if (draftId.value) {
             formData.append('_method', 'PUT');
-            await api.post(`/requisitions/${draftId}`, formData, {
+            await api.post(`/requisitions/${draftId.value}`, formData, {
                 headers: { 'Content-Type': 'multipart/form-data' }
             });
         } else {
@@ -428,25 +516,8 @@ const submitRequest = async (targetStatus: 'Pending' | 'Draft') => {
         }
         
         router.push('/');
-    } catch (error) {
-        if (axios.isAxiosError(error) && error.response) {
-            const firstValidationError = error.response.data?.errors
-                ? Object.values(error.response.data.errors).flat()[0]
-                : null;
-            if (typeof firstValidationError === 'string' && firstValidationError) {
-                errorMessage.value = firstValidationError;
-            } else if (error.response.data?.message || error.response.data?.error) {
-                errorMessage.value = error.response.data.message || error.response.data.error;
-            } else if (error.response.status === 401) {
-                errorMessage.value = "Session expired. Please log out and log back in.";
-            } else if (error.response.status === 422) {
-                errorMessage.value = "Backend Validation Error: Please check all fields.";
-            } else {
-                errorMessage.value = "Server error occurred. Could not save.";
-            }
-        } else {
-            errorMessage.value = "An unexpected error occurred.";
-        }
+    } catch (error: unknown) {
+        errorMessage.value = extractApiError(error, 'Server error occurred. Could not save.');
     } finally {
         isSubmitting.value = false;
     }
@@ -508,11 +579,23 @@ export default {
         </div>
 
         <div v-if="isHardBlock" class="alert alert-danger fw-bold border-0 shadow-sm mb-4">
-            <i class="fa-solid fa-ban me-2"></i> Hard Block: This request (${{ grandTotalUSD.toLocaleString(undefined, { maximumFractionDigits: 2 }) }}) exceeds your remaining available budget (${{ budget.remaining.toLocaleString() }}).
+            <i class="fa-solid fa-ban me-2"></i> Hard Block: This request ({{ formatMoney(grandTotalUSD, 'USD') }}) exceeds your remaining available budget ({{ formatMoney(budget.remaining, 'USD') }}).
         </div>
 
         <div v-else-if="isSoftWarning" class="alert alert-warning fw-bold border-0 shadow-sm mb-4 text-dark">
             <i class="fa-solid fa-circle-info me-2"></i> Soft Warning: This purchase brings budget utilization to {{ projectedUtilizationPct }}% (threshold: {{ budget.soft_threshold_pct }}%).
+        </div>
+
+        <div v-if="contractPriceCheck?.has_violations" class="alert alert-warning border-0 shadow-sm mb-4 small">
+            <div class="fw-bold text-dark mb-1">
+                <i class="fa-solid fa-file-contract text-warning me-2"></i>Contract Rate Card Deviation Detected
+            </div>
+            <ul class="mb-0 ps-3">
+                <li v-for="(line, lIdx) in contractPriceCheck.lines.filter(l => l.violation)" :key="lIdx">
+                    <strong>{{ line.name }}</strong>: Requested {{ formatMoney(line.requested_unit_price, form.currency) }} exceeds contracted rate {{ formatMoney(line.agreed_unit_price, form.currency) }}
+                    <span v-if="line.vendor_name">({{ line.vendor_name }} · {{ line.contract_number }})</span>.
+                </li>
+            </ul>
         </div>
 
         <div class="card border-0 shadow-sm p-4">
@@ -590,7 +673,7 @@ export default {
                                     <input v-model.number="item.qty" type="number" min="1" class="form-control border-0 rounded-0 px-3 py-2">
                                 </td>
                                 <td class="text-end fw-bold px-3">
-                                    {{ form.currency === 'USD' ? '$' : 'Rp' }}{{ (item.price * item.qty).toLocaleString() }}
+                                    {{ formatMoney(item.price * item.qty, form.currency) }}
                                 </td>
                                 <td class="text-center p-0">
                                     <button type="button" @click="removeItem(index)" class="btn btn-sm btn-link text-danger" :disabled="form.items.length === 1">
@@ -663,13 +746,13 @@ export default {
                             </div>
                             
                             <div v-if="form.currency === 'USD'" class="mb-3 d-flex justify-content-between align-items-center">
-                                <span class="text-muted small">IDR Exchange Rate</span>
-                                <input v-model.number="form.exchange_rate" type="number" min="1" class="form-control form-control-sm w-50 text-end">
+                                <span class="text-muted small">IDR Exchange Rate (System)</span>
+                                <input :value="form.exchange_rate" type="number" class="form-control form-control-sm w-50 text-end bg-white text-muted" readonly disabled>
                             </div>
 
                             <div class="mb-2 d-flex justify-content-between align-items-center">
                                 <span class="text-muted small fw-bold">Subtotal:</span>
-                                <span class="fw-bold text-dark">{{ form.currency === 'USD' ? '$' : 'Rp' }}{{ subtotal.toLocaleString(undefined, {minimumFractionDigits: 2}) }}</span>
+                                <span class="fw-bold text-dark">{{ formatMoney(subtotal, form.currency) }}</span>
                             </div>
 
                             <div class="mb-3 d-flex justify-content-between align-items-center border-bottom pb-3">
@@ -677,16 +760,16 @@ export default {
                                     <input class="form-check-input mt-0" type="checkbox" v-model="form.has_tax" id="taxToggle" style="cursor: pointer;">
                                     <label class="form-check-label text-muted small fw-bold m-0" for="taxToggle" style="cursor: pointer;">Apply VAT / PPN (11%)</label>
                                 </div>
-                                <span class="fw-bold text-dark">{{ form.currency === 'USD' ? '$' : 'Rp' }}{{ taxAmount.toLocaleString(undefined, {minimumFractionDigits: 2}) }}</span>
+                                <span class="fw-bold text-dark">{{ formatMoney(taxAmount, form.currency) }}</span>
                             </div>
 
                             <div class="text-end mt-auto">
                                 <span class="text-muted small d-block text-uppercase fw-bold mb-1">Grand Total</span>
                                 <h3 class="fw-bold text-dark mb-0">
-                                    {{ form.currency === 'USD' ? '$' : 'Rp' }}{{ grandTotal.toLocaleString(undefined, {minimumFractionDigits: 2}) }}
+                                    {{ formatMoney(grandTotal, form.currency) }}
                                 </h3>
                                 <div v-if="form.currency === 'USD'" class="text-muted small mt-1">
-                                    ≈ Rp{{ (grandTotal * form.exchange_rate).toLocaleString(undefined, {minimumFractionDigits: 2}) }}
+                                    ≈ {{ formatMoney(grandTotal * form.exchange_rate, 'IDR') }}
                                 </div>
                             </div>
                         </div>

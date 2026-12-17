@@ -2,11 +2,13 @@
 import { ref, onMounted, computed } from 'vue';
 import { useRouter } from 'vue-router';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
 import PaginationBar from '../../components/PaginationBar.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import { useAuthStore } from '../../stores/auth';
+import { useI18n } from '../../i18n';
+import { formatMoney } from '../../utils/formatting';
 
 interface RfqLine {
     line_id?: string;
@@ -76,12 +78,17 @@ interface VendorOption {
 const router = useRouter();
 const toast = useToast();
 const authStore = useAuthStore();
+const { t } = useI18n();
 const canCreatePo = computed(() => ['admin', 'finance'].includes(authStore.userRole));
 const canAward = computed(() => ['vp', 'finance', 'admin'].includes(authStore.userRole));
+const eligibleVendors = computed(() =>
+    vendors.value.filter(v => !v.status || !['blocked', 'suspended'].includes(v.status))
+);
 
 const rfqs = ref<RfqRecord[]>([]);
 const vendors = ref<VendorOption[]>([]);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const processing = ref(false);
 const pagination = ref({ current_page: 1, last_page: 1, total: 0 });
 
@@ -118,6 +125,7 @@ const vendorId = (v: VendorOption) => String(v.id || v._id || '');
 
 const fetchRfqs = async (page = 1) => {
     loading.value = true;
+    loadError.value = null;
     try {
         const [rfqRes, venRes] = await Promise.all([
             api.get('/rfqs', { params: { page } }),
@@ -132,8 +140,8 @@ const fetchRfqs = async (page = 1) => {
             total: meta.total ?? rfqs.value.length,
         };
         vendors.value = Array.isArray(venRes.data) ? venRes.data : (venRes.data.data || []);
-    } catch {
-        toast.error('Failed to load RFQs.');
+    } catch (error) {
+        loadError.value = extractApiError(error, t('rfq.loadError'));
     } finally {
         loading.value = false;
     }
@@ -158,7 +166,7 @@ const createRfq = async () => {
         createForm.value = defaultCreateForm();
         await fetchRfqs(1);
     } catch (e: unknown) {
-        toast.error(axios.isAxiosError(e) ? (e.response?.data?.message || 'Failed to create RFQ.') : 'Failed to create RFQ.');
+        toast.error(extractApiError(e, 'Failed to create RFQ.'));
     } finally {
         processing.value = false;
     }
@@ -169,12 +177,12 @@ const publishRfq = async (r: RfqRecord) => {
     try {
         await api.post(`/rfqs/${rfqId(r)}/publish`);
         toast.success('RFQ published and invited vendors notified.');
-        await fetchRfqs();
+        await fetchRfqs(pagination.value.current_page);
         if (activeRfq.value && rfqId(activeRfq.value) === rfqId(r)) {
             await inspectRfq(r);
         }
     } catch (e: unknown) {
-        toast.error(axios.isAxiosError(e) ? (e.response?.data?.message || 'Publish failed.') : 'Publish failed.');
+        toast.error(extractApiError(e, 'Publish failed.'));
     } finally {
         processing.value = false;
     }
@@ -204,9 +212,9 @@ const submitQuote = async () => {
         toast.success('Vendor quote recorded.');
         showQuoteModal.value = false;
         await inspectRfq(activeRfq.value);
-        await fetchRfqs();
+        await fetchRfqs(pagination.value.current_page);
     } catch (e: unknown) {
-        toast.error(axios.isAxiosError(e) ? (e.response?.data?.message || 'Failed to record quote.') : 'Failed to record quote.');
+        toast.error(extractApiError(e, 'Failed to record quote.'));
     } finally {
         processing.value = false;
     }
@@ -218,13 +226,13 @@ const awardQuote = async (quoteId: string, createPo: boolean) => {
     try {
         const res = await api.post(`/rfqs/${rfqId(activeRfq.value)}/award/${quoteId}`, { create_po: createPo });
         toast.success(createPo ? 'Quote awarded and converted directly to Purchase Order!' : 'Quote awarded and converted to Draft Requisition!');
-        await fetchRfqs();
+        await fetchRfqs(pagination.value.current_page);
         await inspectRfq(activeRfq.value);
         if (res.data.purchase_order?.id) {
             router.push(`/purchase-orders/${res.data.purchase_order.id}`);
         }
     } catch (e: unknown) {
-        toast.error(axios.isAxiosError(e) ? (e.response?.data?.message || 'Award failed.') : 'Award failed.');
+        toast.error(extractApiError(e, 'Award failed.'));
     } finally {
         processing.value = false;
     }
@@ -247,11 +255,11 @@ export default { name: 'RfqHubView' };
     <MainLayout>
         <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-3">
             <div>
-                <h3 class="fw-bold text-dark mb-1">RFQ / RFP Sourcing</h3>
-                <p class="text-muted mb-0">Request vendor quotes, compare bids side-by-side with weighted scoring, and convert winners to Requisition/PO.</p>
+                <h3 class="fw-bold text-dark mb-1">{{ t('rfq.title') }}</h3>
+                <p class="text-muted mb-0">{{ t('rfq.subtitle') }}</p>
             </div>
             <button @click="openCreateModal" class="btn btn-dark shadow-sm px-4 fw-bold">
-                <i class="fa-solid fa-plus me-2"></i>New RFQ
+                <i class="fa-solid fa-plus me-2"></i>{{ t('rfq.newRfq') }}
             </button>
         </div>
 
@@ -259,26 +267,33 @@ export default { name: 'RfqHubView' };
             <div class="col-lg-5">
                 <div class="card border-0 shadow-sm rounded-3">
                     <div class="card-header bg-white py-3 px-4 fw-bold">Quote Requests</div>
-                    <div v-if="loading" class="text-center py-5"><div class="spinner-border text-primary"></div></div>
-                    <div v-else class="list-group list-group-flush">
-                        <button
-                            v-for="r in rfqs"
-                            :key="rfqId(r)"
-                            type="button"
-                            class="list-group-item list-group-item-action p-3 text-start"
-                            :class="activeRfq && rfqId(activeRfq) === rfqId(r) ? 'bg-primary bg-opacity-10' : ''"
-                            @click="inspectRfq(r)"
-                        >
-                            <div class="d-flex justify-content-between align-items-center mb-1">
-                                <span class="font-monospace fw-bold text-primary">{{ r.rfq_number }}</span>
-                                <span class="badge text-uppercase" :class="r.status === 'awarded' ? 'bg-success' : (r.status === 'open' || r.status === 'evaluating' ? 'bg-primary' : 'bg-secondary')">{{ r.status }}</span>
-                            </div>
-                            <div class="fw-bold text-dark">{{ r.title }}</div>
-                            <div class="small text-muted">{{ r.department }} • {{ r.category }} • {{ r.items?.length || 0 }} item(s) • Due {{ r.submission_deadline || 'N/A' }}</div>
-                        </button>
-                        <div v-if="rfqs.length === 0" class="p-4 text-center text-muted small">No RFQs yet. Click "New RFQ" to launch competitive sourcing.</div>
-                    </div>
-                    <PaginationBar :current-page="pagination.current_page" :last-page="pagination.last_page" :total="pagination.total" @change="fetchRfqs" />
+                    <AsyncState
+                        :loading="loading"
+                        :error="loadError"
+                        :empty="!loading && !loadError && rfqs.length === 0"
+                        :empty-message="t('rfq.empty')"
+                        empty-icon="fa-solid fa-scale-unbalanced"
+                        @retry="fetchRfqs(pagination.current_page)"
+                    >
+                        <div class="list-group list-group-flush">
+                            <button
+                                v-for="r in rfqs"
+                                :key="rfqId(r)"
+                                type="button"
+                                class="list-group-item list-group-item-action p-3 text-start"
+                                :class="activeRfq && rfqId(activeRfq) === rfqId(r) ? 'bg-primary bg-opacity-10' : ''"
+                                @click="inspectRfq(r)"
+                            >
+                                <div class="d-flex justify-content-between align-items-center mb-1">
+                                    <span class="font-monospace fw-bold text-primary">{{ r.rfq_number }}</span>
+                                    <span class="badge text-uppercase" :class="r.status === 'awarded' ? 'bg-success' : (r.status === 'open' || r.status === 'evaluating' ? 'bg-primary' : 'bg-secondary')">{{ r.status }}</span>
+                                </div>
+                                <div class="fw-bold text-dark">{{ r.title }}</div>
+                                <div class="small text-muted">{{ r.department }} • {{ r.category }} • {{ r.items?.length || 0 }} item(s) • Due {{ r.submission_deadline || 'N/A' }}</div>
+                            </button>
+                        </div>
+                        <PaginationBar :current-page="pagination.current_page" :last-page="pagination.last_page" :total="pagination.total" @change="fetchRfqs" />
+                    </AsyncState>
                 </div>
             </div>
 
@@ -294,7 +309,13 @@ export default { name: 'RfqHubView' };
                             <h5 class="fw-bold mb-0">{{ activeRfq.rfq_number }} — {{ activeRfq.title }}</h5>
                             <span class="small text-muted">Currency: {{ activeRfq.currency }} • Status: {{ activeRfq.status }}</span>
                         </div>
-                        <div class="d-flex gap-2">
+                        <div class="d-flex flex-wrap gap-2">
+                            <router-link v-if="activeRfq.converted_requisition_id" :to="`/requisition/${activeRfq.converted_requisition_id}`" class="btn btn-outline-primary btn-sm fw-bold">
+                                <i class="fa-solid fa-file-lines me-1"></i>Open Requisition
+                            </router-link>
+                            <router-link v-if="activeRfq.converted_po_id" :to="`/purchase-orders/${activeRfq.converted_po_id}`" class="btn btn-success btn-sm fw-bold">
+                                <i class="fa-solid fa-file-contract me-1"></i>Open Purchase Order
+                            </router-link>
                             <button v-if="activeRfq.status === 'draft'" @click="publishRfq(activeRfq)" class="btn btn-primary btn-sm fw-bold" :disabled="processing">
                                 Publish &amp; Invite Vendors
                             </button>
@@ -306,9 +327,9 @@ export default { name: 'RfqHubView' };
 
                     <div class="card-body p-4" v-if="comparison">
                         <div class="row g-2 mb-4">
-                            <div class="col-12 col-sm-4"><div class="bg-light p-2 px-3 rounded h-100"><div class="small text-muted">Baseline</div><div class="fw-bold">{{ activeRfq.currency }} {{ comparison.baseline_total.toLocaleString() }}</div></div></div>
-                            <div class="col-12 col-sm-4"><div class="bg-light p-2 px-3 rounded h-100"><div class="small text-muted">Lowest Bid</div><div class="fw-bold text-primary">{{ comparison.lowest_quote_total !== null ? `${activeRfq.currency} ${comparison.lowest_quote_total.toLocaleString()}` : '—' }}</div></div></div>
-                            <div class="col-12 col-sm-4"><div class="bg-success bg-opacity-10 p-2 px-3 rounded h-100"><div class="small text-success">Potential Savings</div><div class="fw-bold text-success">{{ activeRfq.currency }} {{ comparison.potential_savings.toLocaleString() }}</div></div></div>
+                            <div class="col-12 col-sm-4"><div class="bg-light p-2 px-3 rounded h-100"><div class="small text-muted">Baseline</div><div class="fw-bold">{{ formatMoney(comparison.baseline_total, activeRfq.currency) }}</div></div></div>
+                            <div class="col-12 col-sm-4"><div class="bg-light p-2 px-3 rounded h-100"><div class="small text-muted">Lowest Bid</div><div class="fw-bold text-primary">{{ comparison.lowest_quote_total !== null ? formatMoney(comparison.lowest_quote_total, activeRfq.currency) : '—' }}</div></div></div>
+                            <div class="col-12 col-sm-4"><div class="bg-success bg-opacity-10 p-2 px-3 rounded h-100"><div class="small text-success">Potential Savings</div><div class="fw-bold text-success">{{ formatMoney(comparison.potential_savings, activeRfq.currency) }}</div></div></div>
                         </div>
 
                         <h6 class="small text-uppercase fw-bold text-muted mb-2">Ranked Bids (60% Price · 25% Lead Time · 15% Vendor Score)</h6>
@@ -395,7 +416,7 @@ export default { name: 'RfqHubView' };
                             <label class="form-label small fw-bold text-secondary d-block">Invite Vendors</label>
                             <div class="d-flex flex-wrap gap-1">
                                 <button
-                                    v-for="v in vendors.filter(x => x.status !== 'blocked')"
+                                    v-for="v in eligibleVendors"
                                     :key="vendorId(v)"
                                     type="button"
                                     class="btn btn-sm"
@@ -431,7 +452,7 @@ export default { name: 'RfqHubView' };
                     </div>
                     <div class="modal-footer">
                         <button type="button" class="btn btn-light" @click="showCreateModal = false">Cancel</button>
-                        <button type="button" class="btn btn-dark fw-bold" @click="createRfq" :disabled="processing || !createForm.title">Create Draft RFQ</button>
+                        <button type="button" class="btn btn-dark fw-bold" @click="createRfq" :disabled="processing || !createForm.title.trim() || createForm.items.length === 0 || createForm.items.some(i => !i.name.trim())">Create Draft RFQ</button>
                     </div>
                 </div>
             </div>
@@ -452,7 +473,7 @@ export default { name: 'RfqHubView' };
                                 <label class="form-label small fw-bold text-secondary">Vendor</label>
                                 <select v-model="quoteForm.vendor_id" class="form-select form-select-sm">
                                     <option value="" disabled>Select vendor...</option>
-                                    <option v-for="v in vendors" :key="vendorId(v)" :value="vendorId(v)">{{ v.name }}</option>
+                                    <option v-for="v in eligibleVendors" :key="vendorId(v)" :value="vendorId(v)">{{ v.name }}</option>
                                 </select>
                             </div>
                             <div class="col-md-3"><label class="form-label small fw-bold text-secondary">Lead Time (days)</label><input v-model.number="quoteForm.lead_time_days" type="number" min="1" class="form-control form-control-sm"></div>

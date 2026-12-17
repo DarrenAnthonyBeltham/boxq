@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue';
-import { useToast } from 'vue-toastification';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import { useI18n } from '../../i18n';
+import { formatMoney } from '../../utils/formatting';
 
 interface Product {
     _id?: string;
@@ -16,18 +17,20 @@ interface Product {
     is_active: boolean;
 }
 
-const toast = useToast();
 const { t } = useI18n();
 const products = ref<Product[]>([]);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const searchQuery = ref('');
 
 const fetchProducts = async () => {
+    loading.value = true;
+    loadError.value = null;
     try {
         const response = await api.get('/products');
         products.value = Array.isArray(response.data) ? response.data : (response.data?.data || []);
-    } catch {
-        toast.error('Failed to load catalog products.');
+    } catch (e: unknown) {
+        loadError.value = extractApiError(e, 'Failed to load catalog products.');
     } finally {
         loading.value = false;
     }
@@ -67,19 +70,16 @@ export default {
             </div>
         </div>
 
-        <div v-if="loading" class="text-center py-5">
-            <div class="spinner-border text-primary" role="status">
-                <span class="visually-hidden">{{ t('common.loading') }}</span>
-            </div>
-        </div>
-
-        <div v-else-if="filteredProducts.length === 0" class="text-center py-5 text-muted">
-            <i class="fa-solid fa-box-open fs-1 mb-3 opacity-50"></i>
-            <h5>No products found</h5>
-            <p>Try adjusting your search query.</p>
-        </div>
-
-        <div v-else class="row row-cols-1 row-cols-md-3 g-4">
+        <AsyncState
+            :loading="loading"
+            :error="loadError"
+            :empty="filteredProducts.length === 0"
+            empty-title="No products found"
+            empty-message="Try adjusting your search query."
+            empty-icon="fa-box-open"
+            @retry="fetchProducts"
+        >
+        <div class="row row-cols-1 row-cols-md-3 g-4">
             <div v-for="product in filteredProducts" :key="product._id || product.id" class="col">
                 <div class="card h-100 border-0 shadow-sm">
                     <div class="card-body d-flex flex-column">
@@ -90,12 +90,13 @@ export default {
                         <h5 class="card-title fw-bold text-dark mb-2">{{ product.name }}</h5>
                         <p class="card-text text-muted small mb-4">{{ product.description }}</p>
                         <div class="mt-auto d-flex justify-content-between align-items-center pt-3 border-top">
-                            <h5 class="fw-bold text-primary mb-0">${{ Number(product.price).toFixed(2) }}</h5>
-                            <router-link to="/create" class="btn btn-sm btn-outline-primary fw-bold">Request Item</router-link>
+                            <h5 class="fw-bold text-primary mb-0">{{ formatMoney(product.price, 'USD') }}</h5>
+                            <router-link :to="`/create?product_id=${product._id || product.id}`" class="btn btn-sm btn-outline-primary fw-bold">Request Item</router-link>
                         </div>
                     </div>
                 </div>
             </div>
         </div>
+        </AsyncState>
     </MainLayout>
 </template>

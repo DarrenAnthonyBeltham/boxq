@@ -4,6 +4,7 @@ import Toast, { POSITION, type PluginOptions } from 'vue-toastification';
 import 'vue-toastification/dist/index.css';
 import App from './App.vue';
 import router from './router';
+import { useAuthStore } from './stores/auth';
 
 import 'bootstrap/dist/css/bootstrap.min.css';
 import 'bootstrap';
@@ -30,6 +31,14 @@ const toastOptions: PluginOptions = {
 app.use(pinia);
 app.use(router);
 app.use(Toast, toastOptions);
+
+const authStore = useAuthStore(pinia);
+window.addEventListener('auth-unauthorized', () => {
+    authStore.clearAuth();
+});
+if (authStore.token) {
+    authStore.checkAuth();
+}
 
 app.mount('#app');
 

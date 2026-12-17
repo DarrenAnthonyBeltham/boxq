@@ -46,12 +46,17 @@ class PurchaseOrderController extends Controller
             $query->where('status', (string) $request->input('status'));
         }
 
+        if ($request->filled('fulfillment_status')) {
+            $query->where('fulfillment_status', (string) $request->input('fulfillment_status'));
+        }
+
         if ($request->filled('search')) {
             $search = (string) $request->input('search');
             $query->where(function ($builder) use ($search) {
                 $builder->where('po_number', 'like', "%{$search}%")
                     ->orWhere('vendor_name', 'like', "%{$search}%")
-                    ->orWhere('department', 'like', "%{$search}%");
+                    ->orWhere('department', 'like', "%{$search}%")
+                    ->orWhere('tracking_number', 'like', "%{$search}%");
             });
         }
 
@@ -99,7 +104,11 @@ class PurchaseOrderController extends Controller
             return response()->json(['message' => 'The requisition must be approved before generating a purchase order.'], 422);
         }
 
-        $purchaseOrder = $this->purchaseOrders->create($requisition, $vendor, $request->user());
+        try {
+            $purchaseOrder = $this->purchaseOrders->create($requisition, $vendor, $request->user());
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
 
         return response()->json(new PurchaseOrderResource($purchaseOrder), 201);
     }
@@ -140,6 +149,32 @@ class PurchaseOrderController extends Controller
                 $validated,
                 $request->user(),
                 (string) $validated['reason'],
+                $request->ip()
+            );
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        return response()->json(new PurchaseOrderResource($updated));
+    }
+
+    public function updateFulfillment(Request $request, PurchaseOrder $purchaseOrder): JsonResponse
+    {
+        $this->authorize('create', PurchaseOrder::class);
+
+        $validated = $request->validate([
+            'fulfillment_status' => ['required', 'string', 'in:Pending,Acknowledged,Preparing,Shipped,Partially Delivered,Delivered'],
+            'shipping_carrier' => ['nullable', 'string', 'max:100'],
+            'tracking_number' => ['nullable', 'string', 'max:120'],
+            'expected_delivery_date' => ['nullable', 'date'],
+            'fulfillment_notes' => ['nullable', 'string', 'max:1000'],
+        ]);
+
+        try {
+            $updated = $this->purchaseOrders->updateFulfillment(
+                $purchaseOrder,
+                $request->user(),
+                $validated,
                 $request->ip()
             );
         } catch (DomainException $e) {

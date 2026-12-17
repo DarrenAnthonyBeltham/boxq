@@ -73,6 +73,7 @@ class BudgetService
             $specific = Budget::query()
                 ->where('department', $department)
                 ->where('category', $category)
+                ->where('period_type', $periodType)
                 ->where('period_key', $resolvedPeriodKey)
                 ->first();
 
@@ -83,6 +84,9 @@ class BudgetService
             $specificLegacy = Budget::query()
                 ->where('department', $department)
                 ->where('category', $category)
+                ->where(function ($q) use ($periodType) {
+                    $q->where('period_type', $periodType)->orWhereNull('period_type');
+                })
                 ->whereNull('period_key')
                 ->first();
 
@@ -94,6 +98,7 @@ class BudgetService
         $periodDept = Budget::query()
             ->where('department', $department)
             ->whereNull('category')
+            ->where('period_type', $periodType)
             ->where('period_key', $resolvedPeriodKey)
             ->first();
 
@@ -105,6 +110,9 @@ class BudgetService
             ->where('department', $department)
             ->where(function ($q) {
                 $q->whereNull('category')->orWhere('category', '');
+            })
+            ->where(function ($q) use ($periodType) {
+                $q->where('period_type', $periodType)->orWhereNull('period_type');
             })
             ->where(function ($q) {
                 $q->whereNull('period_key')->orWhere('period_key', '');
@@ -354,33 +362,51 @@ class BudgetService
             throw new DomainException('Source and destination budgets must be different.');
         }
 
-        $fromSnapshot = $this->snapshotForBudget($from);
+        $ids = [(string) $from->getKey(), (string) $to->getKey()];
+        sort($ids);
 
-        if ($amount > $fromSnapshot['remaining']) {
-            throw new DomainException(
-                'Insufficient remaining budget to reallocate. Available: $'.number_format($fromSnapshot['remaining'], 2)
-            );
-        }
+        return \Illuminate\Support\Facades\Cache::lock('boxq:budget:reallocate:'.implode(':', $ids), 15)->block(5, function () use ($from, $to, $amount, $actor, $reason) {
+            $from->refresh();
+            $to->refresh();
 
-        $from->reallocated_out = round((float) ($from->reallocated_out ?? 0.0) + $amount, 2);
-        $from->save();
+            $fromSnapshot = $this->snapshotForBudget($from);
 
-        $to->reallocated_in = round((float) ($to->reallocated_in ?? 0.0) + $amount, 2);
-        $to->save();
+            if ($amount > $fromSnapshot['remaining']) {
+                throw new DomainException(
+                    'Insufficient remaining budget to reallocate. Available: $'.number_format($fromSnapshot['remaining'], 2)
+                );
+            }
 
-        return BudgetTransfer::create([
-            'from_budget_id' => (string) $from->getKey(),
-            'to_budget_id' => (string) $to->getKey(),
-            'from_department' => $from->department,
-            'to_department' => $to->department,
-            'from_period_key' => $from->period_key,
-            'to_period_key' => $to->period_key,
-            'amount_usd' => $amount,
-            'type' => BudgetTransfer::TYPE_REALLOCATION,
-            'reason' => strip_tags($reason),
-            'approved_by' => (string) $actor->getKey(),
-            'approved_by_name' => $actor->name,
-        ]);
+            $fromCurr = strtoupper((string) ($from->currency ?: 'USD'));
+            $toCurr = strtoupper((string) ($to->currency ?: 'USD'));
+            $fxRate = max(1.0, (float) config('boxq.currency.default_idr_rate', 15500));
+            $creditAmount = match (true) {
+                $fromCurr === $toCurr => $amount,
+                $fromCurr === 'USD' && $toCurr === 'IDR' => round($amount * $fxRate, 2),
+                $fromCurr === 'IDR' && $toCurr === 'USD' => round($amount / $fxRate, 2),
+                default => $amount,
+            };
+
+            $from->reallocated_out = round((float) ($from->reallocated_out ?? 0.0) + $amount, 2);
+            $from->save();
+
+            $to->reallocated_in = round((float) ($to->reallocated_in ?? 0.0) + $creditAmount, 2);
+            $to->save();
+
+            return BudgetTransfer::create([
+                'from_budget_id' => (string) $from->getKey(),
+                'to_budget_id' => (string) $to->getKey(),
+                'from_department' => $from->department,
+                'to_department' => $to->department,
+                'from_period_key' => $from->period_key,
+                'to_period_key' => $to->period_key,
+                'amount_usd' => $fromCurr === 'IDR' ? round($amount / $fxRate, 2) : $amount,
+                'type' => BudgetTransfer::TYPE_REALLOCATION,
+                'reason' => strip_tags($reason),
+                'approved_by' => (string) $actor->getKey(),
+                'approved_by_name' => $actor->name,
+            ]);
+        });
     }
 
     /**
@@ -404,6 +430,17 @@ class BudgetService
         $results = [];
 
         foreach ($sources as $source) {
+            $alreadyRolled = BudgetTransfer::query()
+                ->where('type', BudgetTransfer::TYPE_ROLLOVER)
+                ->where('from_budget_id', (string) $source->getKey())
+                ->where('from_period_key', $fromPeriodKey)
+                ->where('to_period_key', $toPeriodKey)
+                ->exists();
+
+            if ($alreadyRolled) {
+                continue;
+            }
+
             $snapshot = $this->snapshotForBudget($source);
             $maxRollover = round($source->baseAllocatedAmount() * $capRatio, 2);
             $rollover = round(min($snapshot['remaining'], $maxRollover), 2);
@@ -496,6 +533,18 @@ class BudgetService
             ->where('status', BudgetReservation::STATUS_CONSUMED)
             ->sum('amount_usd');
 
+        // Exclude any requisition already reserved on ANY budget in this period to prevent dept/category double-counting
+        $allPeriodReservedReqIds = BudgetReservation::query()
+            ->where('period_key', $periodKey)
+            ->whereIn('status', [BudgetReservation::STATUS_COMMITTED, BudgetReservation::STATUS_CONSUMED])
+            ->pluck('requisition_id')
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        $excludeIds = array_values(array_unique(array_merge($reservedReqIds, $allPeriodReservedReqIds)));
+
         // Include legacy requisitions in the period that predate BudgetReservation records.
         $legacyQuery = Requisition::query()
             ->where('department', $budget->department)
@@ -507,8 +556,8 @@ class BudgetService
             $legacyQuery->where('category', $budget->category);
         }
 
-        if ($reservedReqIds !== []) {
-            $legacyQuery->whereNotIn('_id', $reservedReqIds);
+        if ($excludeIds !== []) {
+            $legacyQuery->whereNotIn('_id', $excludeIds);
         }
 
         $legacyReqs = $legacyQuery->get(['status', 'total_price', 'currency', 'exchange_rate', 'total_price_usd']);

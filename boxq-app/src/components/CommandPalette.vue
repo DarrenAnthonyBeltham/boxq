@@ -30,14 +30,14 @@ const quickNavItems = computed(() => {
     const role = authStore.userRole;
     const q = query.value.trim().toLowerCase();
     return NAV_ITEMS.filter(item => canAccessRoles(role, item.roles))
-        .filter(item => !q || item.label.toLowerCase().includes(q) || item.to.toLowerCase().includes(q))
         .map(item => ({
-            type: 'Navigate',
+            type: t('common.navigate', 'Navigate'),
             id: item.to,
-            title: item.label,
+            title: t('nav.' + item.label, item.label),
             subtitle: item.to,
             route: item.to,
-        }));
+        }))
+        .filter(item => !q || item.title.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q));
 });
 
 const combinedItems = computed(() => [...results.value, ...quickNavItems.value].slice(0, 12));
@@ -148,7 +148,7 @@ defineExpose({ open });
                         <span class="badge bg-light text-dark border">{{ item.type }}</span>
                     </button>
                     <div v-if="combinedItems.length === 0" class="p-4 text-center text-muted small">
-                        No matches found for "{{ query }}".
+                        {{ t('state.emptyTitle') }} — "{{ query }}"
                     </div>
                 </div>
             </div>

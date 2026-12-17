@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, computed } from 'vue';
 import { useToast } from 'vue-toastification';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
 import { useAuthStore } from '../../stores/auth';
 import { useI18n } from '../../i18n';
@@ -11,6 +11,8 @@ interface Colleague {
     id?: string;
     name: string;
     department: string;
+    role?: string;
+    is_active?: boolean;
 }
 
 const currentUser = ref({
@@ -61,26 +63,32 @@ const getSafeId = (item: Identifiable) => {
 
 const filteredColleagues = computed(() => {
     const currentId = getSafeId(currentUser.value);
-    return colleagues.value.filter(c => getSafeId(c) !== currentId);
+    return colleagues.value.filter(c =>
+        getSafeId(c) !== currentId &&
+        ['manager', 'admin'].includes(c.role || '') &&
+        c.is_active !== false
+    );
 });
 
 onMounted(() => {
     const userData = localStorage.getItem('user');
     if (userData) {
-        const parsed = JSON.parse(userData);
-        currentUser.value = parsed;
-        
-        if (parsed.preferences) {
-            prefForm.email_on_status = parsed.preferences.email_on_status;
-            prefForm.email_on_new = parsed.preferences.email_on_new;
-        }
+        try {
+            const parsed = JSON.parse(userData);
+            currentUser.value = parsed;
+            if (parsed.preferences) {
+                prefForm.email_on_status = parsed.preferences.email_on_status;
+                prefForm.email_on_new = parsed.preferences.email_on_new;
+            }
+            delegationForm.delegated_to_id = parsed.delegated_to_id || '';
+            delegationForm.delegation_start = parsed.delegation_start ? parsed.delegation_start.split('T')[0] : '';
+            delegationForm.delegation_end = parsed.delegation_end ? parsed.delegation_end.split('T')[0] : '';
 
-        delegationForm.delegated_to_id = parsed.delegated_to_id || '';
-        delegationForm.delegation_start = parsed.delegation_start ? parsed.delegation_start.split('T')[0] : '';
-        delegationForm.delegation_end = parsed.delegation_end ? parsed.delegation_end.split('T')[0] : '';
-
-        if (parsed.role === 'manager' || parsed.role === 'admin') {
-            fetchColleagues();
+            if (parsed.role === 'manager' || parsed.role === 'admin') {
+                fetchColleagues();
+            }
+        } catch {
+            // ignore corrupted user payload
         }
     }
 });
@@ -112,8 +120,8 @@ const savePreferences = async () => {
         }
 
         setTimeout(() => (prefSuccess.value = ''), 3000);
-    } catch {
-        toast.error('Failed to save preferences.');
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to save preferences.'));
     } finally {
         isSavingPrefs.value = false;
     }
@@ -144,8 +152,8 @@ const saveDelegation = async () => {
         }
 
         setTimeout(() => (delegationSuccess.value = ''), 3000);
-    } catch {
-        toast.error('Failed to save delegation settings.');
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to save delegation settings.'));
     } finally {
         isSavingDelegation.value = false;
     }
@@ -246,7 +254,7 @@ export default { name: 'AccountSettings' }
                 </div>
             </div>
             
-            <div class="col-lg-4 mt-4 mt-lg-0">
+            <div v-if="currentUser.role === 'manager' || currentUser.role === 'admin'" class="col-lg-4 mt-4 mt-lg-0">
                 <div class="card border-0 shadow-sm bg-primary text-white p-4">
                     <h6 class="fw-bold mb-3"><i class="fa-solid fa-circle-info me-2"></i>How Delegation Works</h6>
                     <p class="small text-white text-opacity-75 mb-3">When you set an active delegation period, any new purchase requests created by your department will automatically be routed to the manager you select here.</p>

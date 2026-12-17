@@ -109,11 +109,18 @@ class OcrController extends Controller
             $fields = $result->json('inference.result.fields') ?? [];
             $poLines = [];
             if (! empty($validated['requisition_id'])) {
-                $po = PurchaseOrder::query()->where('requisition_id', (string) $validated['requisition_id'])->first();
-                if ($po && is_array($po->items)) {
-                    $poLines = $po->items;
-                } elseif ($req = Requisition::query()->find($validated['requisition_id'])) {
-                    $poLines = is_array($req->items) ? $req->items : [];
+                $req = Requisition::query()->find($validated['requisition_id']);
+                if ($req && $request->user()->can('view', $req)) {
+                    $po = PurchaseOrder::query()
+                        ->where('requisition_id', (string) $req->getKey())
+                        ->where('status', '!=', PurchaseOrder::STATUS_CANCELLED)
+                        ->orderBy('created_at', 'desc')
+                        ->first();
+                    if ($po && is_array($po->items)) {
+                        $poLines = $po->items;
+                    } elseif (is_array($req->items)) {
+                        $poLines = $req->items;
+                    }
                 }
             }
 

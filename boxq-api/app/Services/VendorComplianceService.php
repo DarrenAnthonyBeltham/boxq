@@ -185,10 +185,19 @@ class VendorComplianceService
                     'expiring_soon' => $eval['expiring_soon_documents'],
                 ];
 
+                $alertTitle = "Vendor KYC Alert: {$vendor->name}";
                 foreach ($admins as $staff) {
+                    $alreadyNotified = Notification::query()
+                        ->where('user_id', (string) $staff->getKey())
+                        ->where('title', $alertTitle)
+                        ->where('created_at', '>=', now()->subDays(7))
+                        ->exists();
+                    if ($alreadyNotified) {
+                        continue;
+                    }
                     Notification::create([
                         'user_id' => (string) $staff->getKey(),
-                        'title' => "Vendor KYC Alert: {$vendor->name}",
+                        'title' => $alertTitle,
                         'message' => count($eval['expired_documents']).' expired, '.count($eval['expiring_soon_documents']).' expiring within '.$warningDays.' days.',
                         'type' => $eval['expired_documents'] !== [] ? 'danger' : 'warning',
                         'link' => '/vendors/'.$vendor->getKey(),

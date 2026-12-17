@@ -112,6 +112,7 @@ class ProductivityController extends Controller
 
     public function duplicateRequisition(Request $request, Requisition $requisition): JsonResponse
     {
+        $this->authorize('create', Requisition::class);
         $this->authorize('view', $requisition);
         $user = $request->user();
 
@@ -143,6 +144,9 @@ class ProductivityController extends Controller
     public function listTemplates(Request $request): JsonResponse
     {
         $user = $request->user();
+        if ($user->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
         $templates = RequisitionTemplate::query()
             ->where(function ($q) use ($user) {
                 $q->where('owner_id', (string) $user->getKey())
@@ -159,6 +163,10 @@ class ProductivityController extends Controller
 
     public function storeTemplate(Request $request): JsonResponse
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:150'],
             'description' => ['nullable', 'string', 'max:500'],
@@ -172,10 +180,14 @@ class ProductivityController extends Controller
         ]);
 
         $user = $request->user();
+        $scope = $validated['scope'] ?? 'personal';
+        if ($scope === 'global' && ! $user->isAdmin() && ! $user->isFinance()) {
+            $scope = 'department';
+        }
         $template = RequisitionTemplate::create([
             'name' => strip_tags((string) $validated['name']),
             'description' => isset($validated['description']) ? strip_tags((string) $validated['description']) : null,
-            'scope' => $validated['scope'] ?? 'personal',
+            'scope' => $scope,
             'department' => $user->department,
             'category' => $validated['category'] ?? 'General',
             'owner_id' => (string) $user->getKey(),
@@ -204,6 +216,9 @@ class ProductivityController extends Controller
     public function listRecurring(Request $request): JsonResponse
     {
         $user = $request->user();
+        if ($user->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
         $q = RecurringRequisition::query()->orderBy('next_run_at');
         if (! $user->isAdmin()) {
             $q->where('user_id', (string) $user->getKey());
@@ -214,6 +229,10 @@ class ProductivityController extends Controller
 
     public function storeRecurring(Request $request): JsonResponse
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:150'],
             'frequency' => ['required', 'string', 'in:weekly,monthly,quarterly'],

@@ -2,16 +2,17 @@
 import { ref, reactive, onMounted, computed } from 'vue';
 import { useRouter } from 'vue-router';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api, { API_ORIGIN } from '../../services/api';
+import api, { API_ORIGIN, extractApiError } from '../../services/api';
 import { useAuthStore } from '../../stores/auth';
 import { useI18n } from '../../i18n';
 import MainLayout from '../../layouts/MainLayout.vue';
+import VendorLayout from '../../layouts/VendorLayout.vue';
 
 const router = useRouter();
 const toast = useToast();
 const authStore = useAuthStore();
 const { t } = useI18n();
+const layoutComponent = computed(() => authStore.userRole === 'vendor' ? VendorLayout : MainLayout);
 
 const currentUser = ref({
     name: '',
@@ -34,9 +35,14 @@ const passError = ref('');
 const fileInput = ref<HTMLInputElement | null>(null);
 
 onMounted(() => {
-    const userData = localStorage.getItem('user');
-    if (userData) {
-        currentUser.value = JSON.parse(userData);
+    if (authStore.currentUser) {
+        currentUser.value = {
+            name: authStore.currentUser.name || '',
+            email: authStore.currentUser.email || '',
+            department: authStore.currentUser.department || '',
+            role: authStore.currentUser.role || '',
+            avatar: authStore.currentUser.avatar || '',
+        };
     }
 });
 
@@ -65,14 +71,8 @@ const updatePassword = async () => {
         toast.success('Password updated! Please sign in again with your new password.');
         authStore.clearAuth();
         router.push('/login');
-    } catch (error) {
-        if (axios.isAxiosError(error) && error.response?.status === 422) {
-            passError.value = error.response.data.errors?.current_password?.[0]
-                || error.response.data.errors?.new_password?.[0]
-                || 'Invalid input provided.';
-        } else {
-            passError.value = 'A server error occurred. Please try again later.';
-        }
+    } catch (error: unknown) {
+        passError.value = extractApiError(error, 'A server error occurred. Please try again later.');
     } finally {
         isSubmittingPassword.value = false;
     }
@@ -99,11 +99,7 @@ const handleFileUpload = async (event: Event) => {
         });
         
         currentUser.value = response.data.user;
-        if (authStore.token) {
-            authStore.setAuth(response.data.user, authStore.token);
-        } else {
-            localStorage.setItem('user', JSON.stringify(response.data.user));
-        }
+        authStore.updateUser(response.data.user);
 
         window.dispatchEvent(new Event('user-updated'));
         toast.success('Profile avatar updated.');
@@ -121,7 +117,7 @@ export default { name: 'ProfileView' }
 </script>
 
 <template>
-    <MainLayout>
+    <component :is="layoutComponent">
         <div class="mb-4">
             <h3 class="fw-bold text-dark mb-1">{{ t('header.myProfile', 'My Profile') }}</h3>
             <p class="text-muted mb-0">Manage your personal identity and security credentials.</p>
@@ -188,5 +184,5 @@ export default { name: 'ProfileView' }
                 </div>
             </div>
         </div>
-    </MainLayout>
+    </component>
 </template>

@@ -200,7 +200,11 @@ class PaymentController extends Controller
         $line = BankStatementLine::query()->findOrFail($validated['line_id']);
         $payment = Payment::query()->findOrFail($validated['payment_id']);
 
-        $updated = $this->ops->reconcileLine($line, $payment, $request->user());
+        try {
+            $updated = $this->ops->reconcileLine($line, $payment, $request->user());
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
 
         return response()->json($updated);
     }

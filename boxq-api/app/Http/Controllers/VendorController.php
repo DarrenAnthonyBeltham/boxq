@@ -63,13 +63,23 @@ class VendorController extends Controller
 
     public function store(StoreVendorRequest $request): JsonResponse
     {
+        $extra = $request->validate([
+            'status' => ['nullable', 'string', 'in:'.implode(',', Vendor::STATUSES)],
+            'categories' => ['nullable', 'array'],
+            'categories.*' => ['string', 'max:100'],
+            'bank_accounts' => ['nullable', 'array'],
+            'bank_accounts.*.bank_code' => ['required_with:bank_accounts', 'string', 'max:50'],
+            'bank_accounts.*.account_number' => ['required_with:bank_accounts', 'string', 'max:100'],
+            'bank_accounts.*.account_name' => ['required_with:bank_accounts', 'string', 'max:255'],
+        ]);
+
         $vendor = Vendor::create([
             ...$request->validated(),
             'is_active' => $request->validated('is_active') ?? true,
-            'status' => $request->input('status', Vendor::STATUS_APPROVED),
+            'status' => $extra['status'] ?? Vendor::STATUS_APPROVED,
             'compliance_status' => Vendor::COMPLIANCE_INCOMPLETE,
-            'categories' => $request->input('categories', []),
-            'bank_accounts' => $request->input('bank_accounts', []),
+            'categories' => array_map('strip_tags', $extra['categories'] ?? []),
+            'bank_accounts' => $extra['bank_accounts'] ?? [],
             'kyc_documents' => [],
         ]);
 
@@ -95,12 +105,21 @@ class VendorController extends Controller
 
     public function update(UpdateVendorRequest $request, Vendor $vendor): VendorResource
     {
+        $extra = $request->validate([
+            'categories' => ['sometimes', 'array'],
+            'categories.*' => ['string', 'max:100'],
+            'bank_accounts' => ['sometimes', 'array'],
+            'bank_accounts.*.bank_code' => ['required_with:bank_accounts', 'string', 'max:50'],
+            'bank_accounts.*.account_number' => ['required_with:bank_accounts', 'string', 'max:100'],
+            'bank_accounts.*.account_name' => ['required_with:bank_accounts', 'string', 'max:255'],
+        ]);
+
         $vendor->fill($request->validated());
-        if ($request->has('categories')) {
-            $vendor->categories = (array) $request->input('categories', []);
+        if (array_key_exists('categories', $extra)) {
+            $vendor->categories = array_map('strip_tags', $extra['categories']);
         }
-        if ($request->has('bank_accounts')) {
-            $vendor->bank_accounts = (array) $request->input('bank_accounts', []);
+        if (array_key_exists('bank_accounts', $extra)) {
+            $vendor->bank_accounts = $extra['bank_accounts'];
         }
         $vendor->save();
 
@@ -212,6 +231,10 @@ class VendorController extends Controller
     public function resolveDispute(Request $request, Vendor $vendor, VendorDispute $dispute): JsonResponse
     {
         $this->authorize('update', $vendor);
+
+        if ((string) $dispute->vendor_id !== (string) $vendor->getKey()) {
+            return response()->json(['message' => 'Dispute does not belong to this vendor.'], 404);
+        }
 
         $validated = $request->validate([
             'status' => ['required', 'string', 'in:investigating,resolved'],

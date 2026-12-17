@@ -345,6 +345,7 @@ class SecurityAndEnterpriseFlowsTest extends TestCase
             'openidconnect.googleapis.com/v1/userinfo' => Http::response([
                 'sub' => 'google-sub-123',
                 'email' => 'sso-user@boxq.test',
+                'email_verified' => true,
                 'name' => 'SSO Finance User',
             ], 200),
         ]);

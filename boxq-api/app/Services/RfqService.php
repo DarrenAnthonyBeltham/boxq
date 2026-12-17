@@ -64,11 +64,13 @@ class RfqService
         }
 
         $vendors = Vendor::query()->whereIn('_id', $vendorIds)->get();
+        $invitedCount = 0;
 
         foreach ($vendors as $vendor) {
             if (! $vendor->canReceivePurchaseOrder()) {
                 continue;
             }
+            $invitedCount++;
 
             RfqQuote::updateOrCreate(
                 ['rfq_id' => (string) $rfq->getKey(), 'vendor_id' => (string) $vendor->getKey()],
@@ -98,6 +100,10 @@ class RfqService
             }
         }
 
+        if ($invitedCount === 0) {
+            throw new DomainException('None of the selected vendors are eligible to receive quotes. Choose at least one active, approved vendor.');
+        }
+
         $rfq->status = Rfq::STATUS_OPEN;
         $rfq->published_at = now();
         $rfq->save();
@@ -112,6 +118,19 @@ class RfqService
     {
         if (! in_array($rfq->status, [Rfq::STATUS_OPEN, Rfq::STATUS_EVALUATING], true)) {
             throw new DomainException('This RFQ is not currently accepting quotes.');
+        }
+
+        if (! $vendor->canReceivePurchaseOrder()) {
+            throw new DomainException('Blocked, suspended, or non-compliant vendors cannot submit quotes.');
+        }
+
+        $invitedIds = array_map('strval', (array) ($rfq->invited_vendor_ids ?? []));
+        if ($invitedIds !== [] && ! in_array((string) $vendor->getKey(), $invitedIds, true)) {
+            throw new DomainException('This vendor was not invited to quote on this RFQ.');
+        }
+
+        if ($rfq->submission_deadline && now()->startOfDay()->gt($rfq->submission_deadline->copy()->endOfDay())) {
+            throw new DomainException('The submission deadline for this RFQ has passed.');
         }
 
         $items = array_values(array_map(function (array $item, int $idx): array {
@@ -203,12 +222,35 @@ class RfqService
             throw new DomainException('Quote does not belong to this RFQ.');
         }
 
+        if (! in_array($quote->status, [RfqQuote::STATUS_SUBMITTED, RfqQuote::STATUS_SHORTLISTED], true)) {
+            throw new DomainException('Only submitted quotes can be awarded.');
+        }
+
+        if ($createPo && ! $actor->isAdmin() && ! $actor->isFinance()) {
+            throw new DomainException('Only Finance or Admin can award directly into a Purchase Order.');
+        }
+
         $vendor = Vendor::query()->findOrFail($quote->vendor_id);
         if (! $vendor->canReceivePurchaseOrder()) {
             throw new DomainException('Cannot award RFQ to a blocked or inactive vendor.');
         }
 
         $comparison = $this->compare($rfq);
+
+        $reqItems = array_map(fn ($item) => [
+            'name' => $item['name'],
+            'qty' => max(0.01, round((float) $item['qty'], 4)),
+            'price' => (float) $item['unit_price'],
+        ], (array) ($quote->items ?? []));
+
+        $calc = $this->calculator->calculate($reqItems, true, $rfq->currency ?: 'USD');
+
+        if ($createPo) {
+            $budgetCheck = app(BudgetService::class)->check((string) $rfq->department, (float) $calc['total_price_usd'], $rfq->category);
+            if (! empty($budgetCheck['is_hard_blocked'])) {
+                throw new DomainException('Award exceeds the remaining department budget and cannot bypass approval.');
+            }
+        }
 
         RfqQuote::query()
             ->where('rfq_id', (string) $rfq->getKey())
@@ -217,14 +259,6 @@ class RfqService
 
         $quote->status = RfqQuote::STATUS_AWARDED;
         $quote->save();
-
-        $reqItems = array_map(fn ($item) => [
-            'name' => $item['name'],
-            'qty' => (int) max(1, round((float) $item['qty'])),
-            'price' => (float) $item['unit_price'],
-        ], (array) ($quote->items ?? []));
-
-        $calc = $this->calculator->calculate($reqItems, true, $rfq->currency ?: 'USD');
 
         $requisition = Requisition::create([
             'user_id' => (string) $actor->getKey(),
@@ -254,6 +288,7 @@ class RfqService
 
         $po = null;
         if ($createPo && ($actor->isAdmin() || $actor->isFinance())) {
+            app(BudgetService::class)->reserve($requisition, $actor);
             $po = $this->purchaseOrders->create($requisition, $vendor, $actor);
         }
 

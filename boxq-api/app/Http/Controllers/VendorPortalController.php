@@ -14,6 +14,7 @@ use App\Models\Vendor;
 use App\Services\PurchaseOrderService;
 use App\Services\RequisitionNotifier;
 use App\Services\RfqService;
+use Barryvdh\DomPDF\Facade\Pdf;
 use DomainException;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Http\JsonResponse;
@@ -48,11 +49,21 @@ class VendorPortalController extends Controller
                 Requisition::STATUS_RECONCILED,
             ]);
 
+        if ($request->filled('status')) {
+            $query->where('status', (string) $request->input('status'));
+        }
+
+        if ($request->filled('fulfillment_status')) {
+            $query->where('fulfillment_status', (string) $request->input('fulfillment_status'));
+        }
+
         if ($request->filled('search')) {
             $search = (string) $request->input('search');
             $query->where(function ($builder) use ($search) {
-                $builder->where('vendor_account_name', 'like', "%{$search}%")
-                    ->orWhere('vendor_email', 'like', "%{$search}%");
+                $builder->where('po_number', 'like', "%{$search}%")
+                    ->orWhere('vendor_account_name', 'like', "%{$search}%")
+                    ->orWhere('vendor_email', 'like', "%{$search}%")
+                    ->orWhere('tracking_number', 'like', "%{$search}%");
             });
         }
 
@@ -80,18 +91,26 @@ class VendorPortalController extends Controller
             return response()->json(['message' => 'An invoice can only be submitted for an active purchase order.'], 422);
         }
 
-        if ($requisition->invoice_attachment) {
-            Storage::disk(config('boxq.attachments.disk'))->delete($requisition->invoice_attachment);
+        $validated = $request->validated();
+
+        try {
+            app(\App\Services\InvoiceService::class)->createAndMatch(
+                $requisition,
+                $request->user(),
+                [
+                    'invoice_number' => $request->input('invoice_number') ?: ('VINV-'.strtoupper(substr((string) $requisition->getKey(), -6)).'-'.now()->format('ymdHis')),
+                    'total_amount' => (float) $validated['invoice_amount'],
+                    'vendor_bank_code' => $validated['vendor_bank_code'],
+                    'vendor_account_number' => $validated['vendor_account_number'],
+                    'vendor_account_name' => $validated['vendor_account_name'],
+                ],
+                $request->file('invoice')
+            );
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
         }
 
-        $path = $request->file('invoice')->store('invoices', config('boxq.attachments.disk'));
-
-        $requisition->invoice_attachment = $path;
-        $requisition->invoice_amount = (float) $request->validated('invoice_amount');
-        $requisition->vendor_bank_code = $request->validated('vendor_bank_code');
-        $requisition->vendor_account_number = $request->validated('vendor_account_number');
-        $requisition->vendor_account_name = $request->validated('vendor_account_name');
-        $requisition->save();
+        $requisition->refresh();
 
         AuditLog::create([
             'requisition_id' => (string) $requisition->getKey(),
@@ -169,6 +188,85 @@ class VendorPortalController extends Controller
         }
 
         return response()->json(new PurchaseOrderResource($updated));
+    }
+
+    public function updateFulfillment(Request $request, PurchaseOrder $purchaseOrder): JsonResponse
+    {
+        $user = $request->user();
+
+        if (! $user->isVendor()) {
+            return response()->json(['message' => 'Vendor access only.'], 403);
+        }
+
+        $validated = $request->validate([
+            'fulfillment_status' => ['required', 'string', 'in:Preparing,Shipped'],
+            'shipping_carrier' => ['nullable', 'string', 'max:100', 'required_if:fulfillment_status,Shipped'],
+            'tracking_number' => ['nullable', 'string', 'max:120', 'required_if:fulfillment_status,Shipped'],
+            'expected_delivery_date' => ['nullable', 'date'],
+            'fulfillment_notes' => ['nullable', 'string', 'max:1000'],
+        ]);
+
+        try {
+            $updated = $this->purchaseOrders->updateFulfillment(
+                $purchaseOrder,
+                $user,
+                $validated,
+                $request->ip()
+            );
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        return response()->json(new PurchaseOrderResource($updated));
+    }
+
+    public function downloadPurchaseOrderPdf(Request $request, PurchaseOrder $purchaseOrder)
+    {
+        $user = $request->user();
+
+        if (! $user->isVendor()) {
+            return response()->json(['message' => 'Vendor access only.'], 403);
+        }
+
+        $poEmail = (string) ($purchaseOrder->vendor_email ?? '');
+        if ($poEmail === '') {
+            $req = Requisition::query()->find($purchaseOrder->requisition_id);
+            $poEmail = (string) ($req?->vendor_email ?? '');
+        }
+
+        if ($poEmail === '' || strcasecmp($poEmail, (string) $user->email) !== 0) {
+            return response()->json(['message' => 'You do not have permission to download this PO.'], 403);
+        }
+
+        /** @var FilesystemAdapter $disk */
+        $disk = Storage::disk(config('boxq.attachments.disk'));
+
+        if ($purchaseOrder->pdf_path && $disk->exists($purchaseOrder->pdf_path)) {
+            return $disk->download($purchaseOrder->pdf_path, $purchaseOrder->po_number.'.pdf');
+        }
+
+        $requisition = Requisition::query()->findOrFail($purchaseOrder->requisition_id);
+        $vendor = Vendor::query()->find($purchaseOrder->vendor_id);
+
+        $pdf = Pdf::loadView('pdf.po', [
+            'requisition' => $requisition,
+            'po' => $purchaseOrder,
+            'vendor' => (object) [
+                'name' => $vendor?->name ?? $purchaseOrder->vendor_name,
+                'address' => $vendor?->address ?? 'N/A',
+                'email' => $vendor?->email ?? 'N/A',
+                'tax_id' => $vendor?->tax_id ?? 'N/A',
+                'payment_terms' => $purchaseOrder->payment_terms ?? $vendor?->payment_terms ?? 'N/A',
+            ],
+        ]);
+
+        return response()->streamDownload(
+            function () use ($pdf) {
+                echo $pdf->output();
+            },
+            $purchaseOrder->po_number.'.pdf',
+            ['Content-Type' => 'application/pdf']
+        );
     }
 
     public function rfqs(Request $request): JsonResponse

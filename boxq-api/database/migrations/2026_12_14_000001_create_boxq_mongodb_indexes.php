@@ -108,6 +108,16 @@ return new class extends Migration
         Schema::connection('mongodb')->table('savings_records', function (Blueprint $collection) {
             $collection->index(['department' => 1, 'recorded_at' => -1], 'savings_dept_recorded');
         });
+
+        Schema::connection('mongodb')->table('users', function (Blueprint $collection) {
+            $collection->unique('email', 'users_email_unique');
+            $collection->index(['role' => 1, 'department' => 1, 'is_active' => 1], 'users_role_dept_active');
+        });
+
+        Schema::connection('mongodb')->table('personal_access_tokens', function (Blueprint $collection) {
+            $collection->unique('token', 'pat_token_unique');
+            $collection->index(['tokenable_id' => 1, 'last_used_at' => -1], 'pat_tokenable_last_used');
+        });
     }
 
     public function down(): void

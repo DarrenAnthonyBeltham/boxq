@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ref, onMounted, watch, computed } from 'vue';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import PaginationBar from '../../components/PaginationBar.vue';
 import CsvImportModal from '../../components/CsvImportModal.vue';
 import { useAuthStore } from '../../stores/auth';
@@ -31,6 +31,7 @@ const canManage = computed(() => ['admin', 'finance'].includes(authStore.userRol
 const isAdmin = computed(() => authStore.userRole === 'admin');
 const vendors = ref<Vendor[]>([]);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const showModal = ref(false);
 const showCsvModal = ref(false);
 const submitting = ref(false);
@@ -57,6 +58,7 @@ const getSafeId = (v: Vendor): string => {
 
 const fetchVendors = async (page = 1) => {
     loading.value = true;
+    loadError.value = null;
     try {
         const response = await api.get('/vendors', {
             params: {
@@ -72,8 +74,8 @@ const fetchVendors = async (page = 1) => {
             last_page: meta.last_page ?? 1,
             total: meta.total ?? vendors.value.length,
         };
-    } catch (error) {
-        toast.error('Failed to load vendors.');
+    } catch (error: unknown) {
+        loadError.value = extractApiError(error, 'Failed to load vendors.');
     } finally {
         loading.value = false;
     }
@@ -112,14 +114,7 @@ const submitVendor = async () => {
         form.value = emptyForm();
         editingVendorId.value = null;
     } catch (error: unknown) {
-        if (axios.isAxiosError(error)) {
-            const firstErr = error.response?.data?.errors
-                ? Object.values(error.response.data.errors).flat()[0]
-                : null;
-            toast.error(typeof firstErr === 'string' ? firstErr : (error.response?.data?.message || 'Failed to save vendor.'));
-        } else {
-            toast.error('Failed to save vendor. Please check all fields.');
-        }
+        toast.error(extractApiError(error, 'Failed to save vendor. Please check all fields.'));
     } finally {
         submitting.value = false;
     }
@@ -182,13 +177,16 @@ export default {
             </div>
         </div>
 
-        <div v-if="loading" class="text-center py-5">
-            <div class="spinner-border text-secondary" role="status">
-                <span class="visually-hidden">{{ t('common.loading') }}</span>
-            </div>
-        </div>
-
-        <div v-else class="card border-0 shadow-sm rounded-3 overflow-hidden">
+        <div class="card border-0 shadow-sm rounded-3 overflow-hidden">
+            <AsyncState
+                :loading="loading"
+                :error="loadError"
+                :empty="vendors.length === 0"
+                empty-title="No vendors found"
+                empty-message="Click Add Vendor to register your first supplier."
+                empty-icon="fa-building"
+                @retry="fetchVendors(pagination.current_page)"
+            >
             <div class="card-body p-0">
                 <div class="table-responsive" tabindex="0" role="region" aria-label="Vendor directory">
                 <table class="table table-hover align-middle mb-0">
@@ -239,9 +237,6 @@ export default {
                                 </button>
                             </td>
                         </tr>
-                        <tr v-if="vendors.length === 0">
-                            <td colspan="6" class="text-center py-5 text-muted">No vendors found. Click "Add Vendor" to begin.</td>
-                        </tr>
                     </tbody>
                 </table>
                 </div>
@@ -252,6 +247,7 @@ export default {
                 :total="pagination.total"
                 @change="fetchVendors"
             />
+            </AsyncState>
         </div>
 
         <div v-if="showModal" class="modal-backdrop fade show" style="opacity: 0.5;"></div>

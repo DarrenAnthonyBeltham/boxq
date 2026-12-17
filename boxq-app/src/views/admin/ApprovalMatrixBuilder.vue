@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import { confirmDialog } from '../../composables/useDialog';
 import { useI18n } from '../../i18n';
 
@@ -66,9 +66,11 @@ const rules = ref<ApprovalRule[]>([]);
 const effectiveRules = ref<ApprovalRule[]>([]);
 const usingDefaults = ref(false);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const saving = ref(false);
 const showModal = ref(false);
 const editingId = ref<string | null>(null);
+const directoryUsers = ref<{ id?: string; _id?: string; name: string; email: string; role: string }[]>([]);
 
 const departments = ['*', 'Engineering', 'Marketing', 'Sales', 'HR', 'Finance', 'IT', 'Operations'];
 const categories = ['*', 'General', 'Hardware', 'Software', 'Office Supplies', 'Cloud & SaaS', 'Travel', 'Professional Services'];
@@ -115,16 +117,34 @@ const simulating = ref(false);
 
 const fetchRules = async () => {
     loading.value = true;
+    loadError.value = null;
     try {
         const res = await api.get('/approval-rules');
         rules.value = res.data.rules || [];
         effectiveRules.value = res.data.effective_rules || [];
         usingDefaults.value = Boolean(res.data.using_defaults);
-    } catch {
-        toast.error('Failed to load approval matrix rules.');
+    } catch (e: unknown) {
+        loadError.value = extractApiError(e, 'Failed to load approval matrix rules.');
     } finally {
         loading.value = false;
     }
+};
+
+const fetchUsersDirectory = async () => {
+    try {
+        const res = await api.get('/users', { params: { per_page: 100 } });
+        const list = Array.isArray(res.data) ? res.data : (res.data?.data || []);
+        directoryUsers.value = list.filter((u: { role: string }) => u.role !== 'vendor');
+    } catch {
+        // Optional dropdown enhancement
+    }
+};
+
+const onApproverTypeChange = (ap: ApproverTarget) => {
+    if (ap.type === 'department_manager') ap.value = 'manager';
+    else if (ap.type === 'role') ap.value = 'vp';
+    else if (ap.type === 'permission') ap.value = 'approvals.vp';
+    else ap.value = '';
 };
 
 const seedDefaults = async () => {
@@ -205,6 +225,12 @@ const removeApprover = (stage: ApprovalStage, idx: number) => {
 };
 
 const saveRule = async () => {
+    const minAmt = form.value.conditions.min_amount_usd;
+    const maxAmt = form.value.conditions.max_amount_usd;
+    if (minAmt != null && maxAmt != null && Number(maxAmt) < Number(minAmt)) {
+        toast.warning('Max amount must be greater than or equal to Min amount.');
+        return;
+    }
     saving.value = true;
     try {
         const payload = {
@@ -221,11 +247,7 @@ const saveRule = async () => {
         showModal.value = false;
         await fetchRules();
     } catch (error: unknown) {
-        if (axios.isAxiosError(error)) {
-            toast.error(error.response?.data?.message || 'Validation failed. Check rule stages and conditions.');
-        } else {
-            toast.error('Failed to save approval rule.');
-        }
+        toast.error(extractApiError(error, 'Validation failed. Check rule stages and conditions.'));
     } finally {
         saving.value = false;
     }
@@ -264,6 +286,7 @@ const runSimulation = async () => {
 
 onMounted(() => {
     fetchRules();
+    fetchUsersDirectory();
 });
 </script>
 
@@ -300,10 +323,8 @@ export default { name: 'ApprovalMatrixBuilder' };
                         <h6 class="fw-bold mb-0">Configured Rules (Evaluated by Lowest Priority First)</h6>
                         <span class="badge bg-light text-dark border">{{ (usingDefaults ? effectiveRules : rules).length }} rules</span>
                     </div>
-                    <div v-if="loading" class="text-center py-5">
-                        <div class="spinner-border text-primary" role="status"></div>
-                    </div>
-                    <div v-else class="list-group list-group-flush">
+                    <AsyncState :loading="loading" :error="loadError" @retry="fetchRules">
+                    <div class="list-group list-group-flush">
                         <div
                             v-for="rule in (usingDefaults ? effectiveRules : rules)"
                             :key="rule.id || rule._id || rule.name"
@@ -357,6 +378,7 @@ export default { name: 'ApprovalMatrixBuilder' };
                             </div>
                         </div>
                     </div>
+                    </AsyncState>
                 </div>
             </div>
 
@@ -575,6 +597,11 @@ export default { name: 'ApprovalMatrixBuilder' };
                                         <input v-model.number="stage.quorum_count" type="number" min="1" class="form-control form-control-sm">
                                     </div>
 
+                                    <div class="form-check mb-2">
+                                        <input :id="`skipReq-${idx}`" v-model="stage.skip_if_requester" type="checkbox" class="form-check-input">
+                                        <label :for="`skipReq-${idx}`" class="form-check-label small text-muted">Skip this stage if requester is an eligible approver (requires another stage)</label>
+                                    </div>
+
                                     <div class="mt-2">
                                         <div class="d-flex justify-content-between align-items-center mb-1">
                                             <label class="form-label small fw-bold text-secondary mb-0">Approver Targets</label>
@@ -582,11 +609,11 @@ export default { name: 'ApprovalMatrixBuilder' };
                                         </div>
                                         <div v-for="(ap, aIdx) in stage.approvers" :key="aIdx" class="row g-2 mb-2 align-items-center">
                                             <div class="col-12 col-sm-5">
-                                                <select v-model="ap.type" class="form-select form-select-sm">
+                                                <select v-model="ap.type" class="form-select form-select-sm" @change="onApproverTypeChange(ap)">
                                                     <option value="department_manager">Department Manager</option>
                                                     <option value="role">Role</option>
                                                     <option value="permission">Permission</option>
-                                                    <option value="user">Specific User ID</option>
+                                                    <option value="user">Specific User</option>
                                                 </select>
                                             </div>
                                             <div class="col">
@@ -595,6 +622,10 @@ export default { name: 'ApprovalMatrixBuilder' };
                                                     <option value="vp">vp</option>
                                                     <option value="finance">finance</option>
                                                     <option value="admin">admin</option>
+                                                </select>
+                                                <select v-else-if="ap.type === 'user' && directoryUsers.length > 0" v-model="ap.value" class="form-select form-select-sm">
+                                                    <option value="" disabled>Select user...</option>
+                                                    <option v-for="u in directoryUsers" :key="u.id || u._id" :value="u.id || u._id">{{ u.name }} ({{ u.role }})</option>
                                                 </select>
                                                 <input v-else v-model="ap.value" type="text" class="form-control form-control-sm" placeholder="e.g. manager / approvals.vp / user_id">
                                             </div>

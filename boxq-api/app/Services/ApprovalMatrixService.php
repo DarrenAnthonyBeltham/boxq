@@ -83,6 +83,19 @@ class ApprovalMatrixService
                     && $approvers->count() === 0
                     && $this->requesterMatchesStage((array) $stageDef, $requester, (string) $requisition->department);
 
+                // Avoid deadlocking when no eligible approver exists (e.g. sole department manager submits own request)
+                if (! $shouldSkip && $eligibleIds === []) {
+                    $fallbackApprovers = User::query()
+                        ->whereIn('role', [User::ROLE_VP, User::ROLE_FINANCE, User::ROLE_ADMIN])
+                        ->where('is_active', '!=', false)
+                        ->when($requesterId !== '', fn ($q) => $q->where('_id', '!=', $requesterId))
+                        ->get();
+                    if ($fallbackApprovers->isNotEmpty()) {
+                        $approvers = $fallbackApprovers;
+                        $eligibleIds = $approvers->map(fn (User $u) => (string) $u->getKey())->values()->all();
+                    }
+                }
+
                 $steps[] = [
                     'index' => $index,
                     'stage_key' => (string) ($stageDef['stage_key'] ?? 'stage_'.$index),
@@ -101,6 +114,37 @@ class ApprovalMatrixService
                     'status' => $shouldSkip ? 'skipped' : 'pending',
                     'started_at' => null,
                     'completed_at' => $shouldSkip ? now()->toISOString() : null,
+                    'sla_due_at' => null,
+                    'decisions' => [],
+                ];
+            }
+
+            // Prevent single-stage skip_if_requester from silently auto-approving a non-auto-approve rule
+            $hasPending = collect($steps)->contains(fn ($s) => $s['status'] === 'pending');
+            if (! $hasPending && $steps !== []) {
+                $escalationUsers = User::query()
+                    ->whereIn('role', [User::ROLE_VP, User::ROLE_FINANCE, User::ROLE_ADMIN])
+                    ->where('is_active', '!=', false)
+                    ->when($requesterId !== '', fn ($q) => $q->where('_id', '!=', $requesterId))
+                    ->get();
+                $steps[] = [
+                    'index' => count($steps),
+                    'stage_key' => 'escalation_review',
+                    'name' => 'Executive / Finance Review',
+                    'mode' => 'serial',
+                    'quorum' => 'any',
+                    'quorum_count' => 1,
+                    'approvers' => [['type' => 'role', 'value' => 'finance']],
+                    'eligible_approver_ids' => $escalationUsers->map(fn (User $u) => (string) $u->getKey())->values()->all(),
+                    'eligible_approvers' => $escalationUsers->map(fn (User $u) => [
+                        'id' => (string) $u->getKey(),
+                        'name' => $u->name,
+                        'role' => $u->role,
+                    ])->values()->all(),
+                    'sla_hours' => 24,
+                    'status' => 'pending',
+                    'started_at' => null,
+                    'completed_at' => null,
                     'sla_due_at' => null,
                     'decisions' => [],
                 ];
@@ -174,8 +218,8 @@ class ApprovalMatrixService
                     ->where('department', $department)
                     ->whereNotNull('delegated_to_id')
                     ->whereNotNull('delegation_start')
-                    ->where('delegation_start', '<=', now()->toDateString())
-                    ->where('delegation_end', '>=', now()->toDateString())
+                    ->where('delegation_start', '<=', now()->endOfDay())
+                    ->where('delegation_end', '>=', now()->startOfDay())
                     ->pluck('delegated_to_id')
                     ->filter()
                     ->unique()

@@ -15,6 +15,10 @@ class RequisitionPolicy
 
     public function view(User $user, Requisition $requisition): bool
     {
+        if ($requisition->isDraft()) {
+            return $user->isAdmin() || $this->owns($user, $requisition);
+        }
+
         if ($user->isAdmin() || $user->isFinance() || $user->isVp()) {
             return true;
         }
@@ -24,6 +28,10 @@ class RequisitionPolicy
         }
 
         if ($user->isManager() && $this->managesDepartment($user, $requisition->department)) {
+            return true;
+        }
+
+        if (! $user->isVendor() && $this->isAssignedRuleApprover($user, $requisition)) {
             return true;
         }
 
@@ -80,12 +88,12 @@ class RequisitionPolicy
 
     public function uploadInvoice(User $user, Requisition $requisition): bool
     {
-        return $user->isAdmin() || $user->isFinance();
+        return $user->isAdmin() || $user->isFinance() || $user->hasPermission('invoices.create');
     }
 
     public function assignVendor(User $user, Requisition $requisition): bool
     {
-        return $user->isAdmin() || $user->isFinance();
+        return $user->isAdmin() || $user->isFinance() || $user->hasPermission('po.manage');
     }
 
     public function updateStatus(User $user, Requisition $requisition): bool
@@ -128,12 +136,40 @@ class RequisitionPolicy
 
     public function sendPurchaseOrder(User $user, Requisition $requisition): bool
     {
-        return $user->isAdmin() || $user->isFinance();
+        return $user->isAdmin() || $user->isFinance() || $user->hasPermission('po.manage');
     }
 
     public function pay(User $user, Requisition $requisition): bool
     {
-        return $user->isAdmin() || $user->isFinance();
+        return $user->isAdmin() || $user->isFinance() || $user->hasPermission('payments.schedule');
+    }
+
+    private function isAssignedRuleApprover(User $user, Requisition $requisition): bool
+    {
+        $workflow = $requisition->approval_workflow;
+        if (! is_array($workflow) || empty($workflow['steps'])) {
+            return false;
+        }
+
+        $uid = (string) $user->getKey();
+        foreach ((array) $workflow['steps'] as $step) {
+            $eligible = array_map('strval', (array) ($step['eligible_approver_ids'] ?? []));
+            if (in_array($uid, $eligible, true)) {
+                return true;
+            }
+            foreach ((array) ($step['approvers'] ?? []) as $target) {
+                $type = (string) ($target['type'] ?? '');
+                $value = (string) ($target['value'] ?? '');
+                if ($type === 'user' && $value === $uid) {
+                    return true;
+                }
+                if ($type === 'permission' && $value !== '' && $user->hasPermission($value)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private function canActOnStage(User $user, Requisition $requisition): bool

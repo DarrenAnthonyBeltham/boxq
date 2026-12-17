@@ -1,8 +1,9 @@
 import { ref } from 'vue';
 
 export type Locale = 'en' | 'id';
+export const LOCALES: readonly Locale[] = ['en', 'id'] as const;
 
-const messages: Record<Locale, Record<string, string>> = {
+export const messages: Record<Locale, Record<string, string>> = {
     en: {
         // Navigation
         'nav.Dashboard': 'Dashboard',
@@ -45,6 +46,11 @@ const messages: Record<Locale, Record<string, string>> = {
         'auth.signingIn': 'Signing in...',
         'auth.newEmployee': 'New employee?',
         'auth.createAccount': 'Create Account',
+        'auth.registerSubtitle': 'Join your team on BoxQ.',
+        'auth.fullName': 'Full Name',
+        'auth.workEmail': 'Work Email',
+        'auth.selectDepartment': 'Select Department',
+        'auth.alreadyHaveAccount': 'Already have an account?',
         'auth.twoFactorTitle': 'Two-Factor Verification',
         'auth.twoFactorSubtitle': 'Enter the 6-digit code from your authenticator app or a recovery code.',
         'auth.totpCode': 'Authenticator Code (6 digits)',
@@ -88,8 +94,14 @@ const messages: Record<Locale, Record<string, string>> = {
         'req.detailsSubtitle': 'Review and process the purchase request.',
         'req.approve': 'Approve',
         'req.reject': 'Reject',
+        'req.recallToDraft': 'Recall to Draft',
         'req.duplicateDraft': 'Duplicate Draft',
         'req.aiApprovalBrief': 'AI Approval Brief',
+        'req.emailPoToVendor': 'Email PO to Vendor',
+        'req.downloadPo': 'Download PO',
+        'req.loadError': 'Failed to load requisition details.',
+        'req.fulfillmentTitle': 'Fulfillment & Shipment Tracking',
+        'req.auditTrail': 'SOC2 Audit Trail',
 
         // Analytics
         'analytics.title': 'Financial Intelligence & Analytics',
@@ -104,10 +116,48 @@ const messages: Record<Locale, Record<string, string>> = {
         // Procurement Modules
         'vendors.title': 'Vendor Directory',
         'vendors.subtitle': 'Manage approved suppliers, KYC compliance, and performance scorecards.',
+        'vendorDetail.back': 'Back to vendors',
+        'vendorDetail.refreshScorecard': 'Recalculate Scorecard',
+        'vendorDetail.scorecard': 'Performance Scorecard',
+        'vendorDetail.kycDocuments': 'KYC & Compliance Documents',
+        'vendorDetail.disputes': 'Vendor Disputes',
+        'vendorDetail.loadError': 'Failed to load vendor profile.',
+
         'po.title': 'Purchase Orders',
-        'po.subtitle': 'Track PO lifecycle, amendments, and vendor acknowledgements.',
+        'po.subtitle': 'Track PO lifecycle, fulfillment, amendments, and vendor acknowledgements.',
+        'po.createPo': 'Create PO',
+        'po.searchPlaceholder': 'Search PO #, vendor, dept, tracking...',
+        'po.allFulfillment': 'All Fulfillment',
+        'po.poNumber': 'PO Number',
+        'po.vendor': 'Vendor',
+        'po.dateGenerated': 'Date Generated',
+        'po.amount': 'Amount',
+        'po.status': 'Status',
+        'po.fulfillment': 'Fulfillment',
+        'po.actions': 'Actions',
+        'po.manage': 'Manage',
+        'po.empty': 'No Purchase Orders found.',
+        'po.loadError': 'Failed to load purchase orders.',
+        'po.detailLoadError': 'Failed to load purchase order details.',
+        'po.downloadPdf': 'Download PDF',
+        'po.sendToVendor': 'Send to Vendor',
+        'po.amendPo': 'Amend PO',
+        'po.closePo': 'Close PO',
+        'po.cancelPo': 'Cancel PO',
+        'po.lineItems': 'PO Line Items',
+        'po.amendmentHistory': 'Amendment History',
+        'po.linkedGrns': 'Linked GRNs',
+        'po.linkedInvoices': 'Linked Invoices',
+        'po.eSignatureVerified': 'Vendor E-Signature Verified',
+
         'grn.title': 'Goods Receipt & Receiving',
-        'grn.subtitle': 'Record line-level received, accepted, rejected, and damaged quantities.',
+        'grn.subtitle': 'Track vendor shipments and record line-level received, accepted, rejected, and damaged quantities.',
+        'grn.searchPlaceholder': 'Search POs, vendors, or items...',
+        'grn.empty': 'No pending deliveries found.',
+        'grn.loadError': 'Failed to load incoming deliveries.',
+        'grn.receiveBtn': 'Receive / Log GRN',
+        'grn.recordReceipt': 'Record Goods Receipt',
+
         'invoices.title': '3-Way Invoice Matching',
         'invoices.subtitle': 'Verify PO ↔ GRN ↔ Invoice line quantities, unit prices, tolerance rules, and duplicate checks.',
         'payments.title': 'Payment Operations & Treasury Hub',
@@ -115,12 +165,133 @@ const messages: Record<Locale, Record<string, string>> = {
         'platform.title': 'Platform, Integrations & Security',
         'platform.subtitle': 'Manage 2FA, active sessions, SSO, webhooks, ERP connectors, multi-entity ledgers, API keys, and PDPA/GDPR compliance.',
 
+        // RFQ & Contracts
+        'rfq.title': 'RFQ & Competitive Sourcing',
+        'rfq.subtitle': 'Create RFQs, invite vendors, compare weighted bids, and award directly into POs.',
+        'rfq.newRfq': 'New RFQ',
+        'rfq.empty': 'No RFQs created yet.',
+        'rfq.loadError': 'Failed to load RFQs.',
+        'contracts.title': 'Contracts & Savings Tracker',
+        'contracts.subtitle': 'Manage rate cards, committed spend caps, price enforcement, and negotiated savings.',
+        'contracts.newContract': 'New Contract',
+        'contracts.empty': 'No contracts registered yet.',
+        'contracts.loadError': 'Failed to load contracts and savings.',
+
+        // Budgets & Users
+        'budgets.title': 'Budget Control Center',
+        'budgets.subtitle': 'Track commitments, actual spend, soft/hard thresholds, rollovers, and reallocations.',
+        'budgets.rolloverPeriod': 'Rollover Period',
+        'budgets.reallocate': 'Reallocate',
+        'budgets.setBudget': 'Set Budget',
+        'budgets.periodType': 'Period Type',
+        'budgets.periodKey': 'Period Key',
+        'budgets.apply': 'Apply',
+        'budgets.empty': 'No budgets configured for {period}.',
+        'budgets.loadError': 'Failed to load budgets.',
+
+        'users.title': 'User Directory',
+        'users.subtitle': 'Manage system access, roles, and vendor accounts.',
+        'users.addUser': 'Add New User',
+        'users.searchPlaceholder': 'Search users by name, email, dept...',
+        'users.empty': 'No users found.',
+        'users.loadError': 'Failed to load users.',
+        'users.edit': 'Edit',
+
+        // Vendor Portal
+        'vendor.portalLabel': 'Supplier Portal',
+        'vendor.myOrders': 'My Orders',
+        'vendor.title': 'Supplier Orders & Fulfillment',
+        'vendor.subtitle': 'Acknowledge POs via e-signature, update shipment tracking, respond to RFQs, and submit invoices securely.',
+        'vendor.openRfqs': 'Open Quote Invitations (RFQs)',
+        'vendor.submitQuote': 'Submit Quote',
+        'vendor.awaitingSignature': 'POs Awaiting Your E-Signature Acceptance',
+        'vendor.reviewSign': 'Review & E-Sign',
+        'vendor.activePos': 'Active Purchase Orders & Fulfillment',
+        'vendor.updateFulfillment': 'Update Fulfillment',
+        'vendor.downloadPo': 'PO PDF',
+        'vendor.searchPlaceholder': 'Search PO Number or tracking...',
+        'vendor.noOrders': 'No purchase orders found for your account.',
+        'vendor.ordersLoadError': 'Failed to load your purchase orders.',
+        'vendor.submitInvoice': 'Submit Invoice',
+        'vendor.fixInvoice': 'Re-submit Invoice',
+        'vendor.invoiceProcessed': 'Invoice Processed',
+        'vendor.invoiceSubmitted': 'Invoice Submitted',
+
+        // Fulfillment Tracking
+        'fulfillment.title': 'Fulfillment & Shipment',
+        'fulfillment.status': 'Fulfillment Status',
+        'fulfillment.carrier': 'Shipping Carrier',
+        'fulfillment.trackingNumber': 'Tracking / AWB Number',
+        'fulfillment.expectedDelivery': 'Expected Delivery',
+        'fulfillment.notes': 'Fulfillment Notes',
+        'fulfillment.timeline': 'Fulfillment Timeline',
+        'fulfillment.updateBtn': 'Update Fulfillment',
+        'fulfillment.saveBtn': 'Save Fulfillment Update',
+        'fulfillment.noTracking': 'Awaiting carrier dispatch',
+        'fulfillment.Pending': 'Pending',
+        'fulfillment.Acknowledged': 'Acknowledged',
+        'fulfillment.Preparing': 'Preparing',
+        'fulfillment.Shipped': 'Shipped',
+        'fulfillment.Partially Delivered': 'Partially Delivered',
+        'fulfillment.Delivered': 'Delivered',
+
+        // Canonical Status Labels
+        'status.Draft': 'Draft',
+        'status.Pending': 'Pending',
+        'status.Approved': 'Approved',
+        'status.Rejected': 'Rejected',
+        'status.Cancelled': 'Cancelled',
+        'status.PO Created': 'PO Created',
+        'status.Generated': 'Generated',
+        'status.Sent': 'Sent',
+        'status.Acknowledged': 'Acknowledged',
+        'status.Partially Received': 'Partially Received',
+        'status.Received': 'Received',
+        'status.Closed': 'Closed',
+        'status.Processing Payment': 'Processing Payment',
+        'status.Partially Paid': 'Partially Paid',
+        'status.Payment Failed': 'Payment Failed',
+        'status.Paid': 'Paid',
+        'status.Reconciled': 'Reconciled',
+
+        // Shared Components & States
+        'state.loading': 'Loading data...',
+        'state.errorTitle': 'Something went wrong',
+        'state.errorFallback': 'We could not load this data. Please check your connection and try again.',
+        'state.retry': 'Try Again',
+        'state.emptyTitle': 'Nothing here yet',
+        'pagination.summary': 'Page {current} of {last}',
+        'pagination.total': '({total} total)',
+        'pagination.previous': 'Previous page',
+        'pagination.next': 'Next page',
+        'csv.importTitle': 'Import {resource} from CSV',
+        'csv.uploadFile': 'Upload CSV File',
+        'csv.pasteContent': 'Or Paste CSV Content',
+        'csv.validationPreview': 'Validation Preview:',
+        'csv.previewSummary': '{valid} valid row(s), {errors} error(s).',
+        'csv.validateBtn': 'Validate Preview',
+        'csv.importBtn': 'Import Now',
+        'comments.title': 'Discussion & @Mentions',
+        'comments.empty': 'No comments yet. Type @ to mention a teammate or approver.',
+        'comments.placeholder': 'Add a comment... Use @name to notify someone',
+        'comments.postBtn': 'Post Comment',
+        'comments.loadError': 'Failed to load comments.',
+        'notFound.title': 'Page Not Found',
+        'notFound.message': 'The page you requested does not exist or you do not have access to it.',
+        'notFound.goBack': 'Go Back',
+        'notFound.returnHome': 'Return to Dashboard',
+
         // Common
         'common.cancel': 'Cancel',
+        'common.confirm': 'Confirm',
         'common.save': 'Save',
         'common.close': 'Close',
         'common.loading': 'Loading...',
         'common.clear': 'Clear',
+        'common.retry': 'Retry',
+        'common.back': 'Back',
+        'common.details': 'Details',
+        'common.navigate': 'Navigate',
     },
     id: {
         // Navigation
@@ -164,6 +335,11 @@ const messages: Record<Locale, Record<string, string>> = {
         'auth.signingIn': 'Memproses...',
         'auth.newEmployee': 'Karyawan baru?',
         'auth.createAccount': 'Buat Akun',
+        'auth.registerSubtitle': 'Bergabung dengan tim Anda di BoxQ.',
+        'auth.fullName': 'Nama Lengkap',
+        'auth.workEmail': 'Email Kerja',
+        'auth.selectDepartment': 'Pilih Departemen',
+        'auth.alreadyHaveAccount': 'Sudah punya akun?',
         'auth.twoFactorTitle': 'Verifikasi Dua Faktor (2FA)',
         'auth.twoFactorSubtitle': 'Masukkan kode 6 digit dari aplikasi autentikator atau kode pemulihan.',
         'auth.totpCode': 'Kode Autentikator (6 digit)',
@@ -207,8 +383,14 @@ const messages: Record<Locale, Record<string, string>> = {
         'req.detailsSubtitle': 'Tinjau dan proses permintaan pembelian.',
         'req.approve': 'Setujui',
         'req.reject': 'Tolak',
+        'req.recallToDraft': 'Tarik ke Draf',
         'req.duplicateDraft': 'Duplikat ke Draf',
         'req.aiApprovalBrief': 'Ringkasan Persetujuan AI',
+        'req.emailPoToVendor': 'Kirim Email PO ke Vendor',
+        'req.downloadPo': 'Unduh PO',
+        'req.loadError': 'Gagal memuat detail permintaan.',
+        'req.fulfillmentTitle': 'Status Pemenuhan & Pengiriman',
+        'req.auditTrail': 'Jejak Audit SOC2',
 
         // Analytics
         'analytics.title': 'Intelijen Keuangan & Analitik',
@@ -223,10 +405,48 @@ const messages: Record<Locale, Record<string, string>> = {
         // Procurement Modules
         'vendors.title': 'Direktori Vendor',
         'vendors.subtitle': 'Kelola pemasok resmi, kepatuhan KYC, dan kartu skor kinerja.',
+        'vendorDetail.back': 'Kembali ke daftar vendor',
+        'vendorDetail.refreshScorecard': 'Hitung Ulang Skor',
+        'vendorDetail.scorecard': 'Kartu Skor Kinerja',
+        'vendorDetail.kycDocuments': 'Dokumen KYC & Kepatuhan',
+        'vendorDetail.disputes': 'Sengketa Vendor',
+        'vendorDetail.loadError': 'Gagal memuat profil vendor.',
+
         'po.title': 'Pesanan Pembelian (PO)',
-        'po.subtitle': 'Pantau siklus PO, amandemen versi, dan tanda tangan vendor.',
+        'po.subtitle': 'Pantau siklus PO, pemenuhan pengiriman, amandemen versi, dan tanda tangan vendor.',
+        'po.createPo': 'Buat PO',
+        'po.searchPlaceholder': 'Cari nomor PO, vendor, dept, resi...',
+        'po.allFulfillment': 'Semua Pengiriman',
+        'po.poNumber': 'Nomor PO',
+        'po.vendor': 'Vendor',
+        'po.dateGenerated': 'Tanggal Dibuat',
+        'po.amount': 'Total Nilai',
+        'po.status': 'Status',
+        'po.fulfillment': 'Pemenuhan',
+        'po.actions': 'Aksi',
+        'po.manage': 'Kelola',
+        'po.empty': 'Belum ada Pesanan Pembelian.',
+        'po.loadError': 'Gagal memuat daftar Pesanan Pembelian.',
+        'po.detailLoadError': 'Gagal memuat detail Pesanan Pembelian.',
+        'po.downloadPdf': 'Unduh PDF',
+        'po.sendToVendor': 'Kirim ke Vendor',
+        'po.amendPo': 'Amandemen PO',
+        'po.closePo': 'Tutup PO',
+        'po.cancelPo': 'Batalkan PO',
+        'po.lineItems': 'Daftar Barang PO',
+        'po.amendmentHistory': 'Riwayat Amandemen',
+        'po.linkedGrns': 'GRN Terkait',
+        'po.linkedInvoices': 'Faktur Terkait',
+        'po.eSignatureVerified': 'Tanda Tangan Elektronik Vendor Terverifikasi',
+
         'grn.title': 'Penerimaan Barang (GRN)',
-        'grn.subtitle': 'Catat jumlah barang diterima, disetujui, ditolak, dan rusak per baris.',
+        'grn.subtitle': 'Pantau pengiriman vendor dan catat jumlah barang diterima, disetujui, ditolak, dan rusak per baris.',
+        'grn.searchPlaceholder': 'Cari PO, vendor, atau barang...',
+        'grn.empty': 'Tidak ada pengiriman tertunda.',
+        'grn.loadError': 'Gagal memuat daftar pengiriman masuk.',
+        'grn.receiveBtn': 'Terima / Catat GRN',
+        'grn.recordReceipt': 'Simpan Penerimaan Barang',
+
         'invoices.title': 'Pencocokan Faktur 3-Arah',
         'invoices.subtitle': 'Verifikasi kuantitas & harga PO ↔ GRN ↔ Faktur, toleransi, dan deteksi duplikat.',
         'payments.title': 'Operasional Pembayaran & Kas',
@@ -234,16 +454,144 @@ const messages: Record<Locale, Record<string, string>> = {
         'platform.title': 'Platform, Integrasi & Keamanan',
         'platform.subtitle': 'Kelola 2FA, sesi aktif, SSO, webhook, konektor ERP, multi-entitas, API key, dan kepatuhan PDPA/GDPR.',
 
+        // RFQ & Contracts
+        'rfq.title': 'RFQ & Pengadaan Kompetitif',
+        'rfq.subtitle': 'Buat RFQ, undang vendor, bandingkan penawaran berbobot, dan ubah langsung menjadi PO.',
+        'rfq.newRfq': 'Buat RFQ Baru',
+        'rfq.empty': 'Belum ada RFQ yang dibuat.',
+        'rfq.loadError': 'Gagal memuat daftar RFQ.',
+        'contracts.title': 'Kontrak & Pelacak Penghematan',
+        'contracts.subtitle': 'Kelola daftar harga kontrak, batas belanja, validasi harga, dan penghematan negosiasi.',
+        'contracts.newContract': 'Kontrak Baru',
+        'contracts.empty': 'Belum ada kontrak terdaftar.',
+        'contracts.loadError': 'Gagal memuat data kontrak dan penghematan.',
+
+        // Budgets & Users
+        'budgets.title': 'Pusat Kontrol Anggaran',
+        'budgets.subtitle': 'Pantau komitmen, belanja aktual, batas peringatan/blokir, rollover, dan realokasi.',
+        'budgets.rolloverPeriod': 'Rollover Periode',
+        'budgets.reallocate': 'Realokasi',
+        'budgets.setBudget': 'Atur Anggaran',
+        'budgets.periodType': 'Tipe Periode',
+        'budgets.periodKey': 'Kode Periode',
+        'budgets.apply': 'Terapkan',
+        'budgets.empty': 'Belum ada anggaran dikonfigurasi untuk {period}.',
+        'budgets.loadError': 'Gagal memuat data anggaran.',
+
+        'users.title': 'Direktori Pengguna',
+        'users.subtitle': 'Kelola akses sistem, peran, dan akun vendor.',
+        'users.addUser': 'Tambah Pengguna',
+        'users.searchPlaceholder': 'Cari nama, email, departemen...',
+        'users.empty': 'Tidak ada pengguna ditemukan.',
+        'users.loadError': 'Gagal memuat daftar pengguna.',
+        'users.edit': 'Ubah',
+
+        // Vendor Portal
+        'vendor.portalLabel': 'Portal Pemasok',
+        'vendor.myOrders': 'Pesanan Saya',
+        'vendor.title': 'Pesanan & Pemenuhan Pemasok',
+        'vendor.subtitle': 'Tandatangani PO secara elektronik, perbarui status pengiriman & resi, ajukan penawaran RFQ, dan unggah faktur.',
+        'vendor.openRfqs': 'Undangan Penawaran Terbuka (RFQ)',
+        'vendor.submitQuote': 'Kirim Penawaran',
+        'vendor.awaitingSignature': 'PO Menunggu Tanda Tangan Elektronik Anda',
+        'vendor.reviewSign': 'Tinjau & Tandatangani',
+        'vendor.activePos': 'Pesanan Pembelian Aktif & Pemenuhan',
+        'vendor.updateFulfillment': 'Perbarui Pengiriman',
+        'vendor.downloadPo': 'PDF PO',
+        'vendor.searchPlaceholder': 'Cari Nomor PO atau nomor resi...',
+        'vendor.noOrders': 'Tidak ada pesanan pembelian untuk akun Anda.',
+        'vendor.ordersLoadError': 'Gagal memuat daftar pesanan pembelian.',
+        'vendor.submitInvoice': 'Unggah Faktur',
+        'vendor.fixInvoice': 'Unggah Ulang Faktur',
+        'vendor.invoiceProcessed': 'Faktur Diproses',
+        'vendor.invoiceSubmitted': 'Faktur Terkirim',
+
+        // Fulfillment Tracking
+        'fulfillment.title': 'Pemenuhan & Pengiriman',
+        'fulfillment.status': 'Status Pemenuhan',
+        'fulfillment.carrier': 'Kurir / Ekspedisi',
+        'fulfillment.trackingNumber': 'Nomor Resi / AWB',
+        'fulfillment.expectedDelivery': 'Estimasi Tiba',
+        'fulfillment.notes': 'Catatan Pengiriman',
+        'fulfillment.timeline': 'Riwayat Pemenuhan',
+        'fulfillment.updateBtn': 'Perbarui Pemenuhan',
+        'fulfillment.saveBtn': 'Simpan Status Pemenuhan',
+        'fulfillment.noTracking': 'Menunggu pengiriman vendor',
+        'fulfillment.Pending': 'Menunggu',
+        'fulfillment.Acknowledged': 'Dikonfirmasi',
+        'fulfillment.Preparing': 'Sedang Disiapkan',
+        'fulfillment.Shipped': 'Dikirim',
+        'fulfillment.Partially Delivered': 'Terkirim Sebagian',
+        'fulfillment.Delivered': 'Terkirim Penuh',
+
+        // Canonical Status Labels
+        'status.Draft': 'Draf',
+        'status.Pending': 'Menunggu Persetujuan',
+        'status.Approved': 'Disetujui',
+        'status.Rejected': 'Ditolak',
+        'status.Cancelled': 'Dibatalkan',
+        'status.PO Created': 'PO Dibuat',
+        'status.Generated': 'Dibuat',
+        'status.Sent': 'Terkirim',
+        'status.Acknowledged': 'Diterima Vendor',
+        'status.Partially Received': 'Diterima Sebagian',
+        'status.Received': 'Diterima',
+        'status.Closed': 'Ditutup',
+        'status.Processing Payment': 'Memproses Pembayaran',
+        'status.Partially Paid': 'Dibayar Sebagian',
+        'status.Payment Failed': 'Pembayaran Gagal',
+        'status.Paid': 'Lunas',
+        'status.Reconciled': 'Terekonsiliasi',
+
+        // Shared Components & States
+        'state.loading': 'Memuat data...',
+        'state.errorTitle': 'Terjadi kesalahan',
+        'state.errorFallback': 'Kami tidak dapat memuat data ini. Periksa koneksi Anda lalu coba lagi.',
+        'state.retry': 'Coba Lagi',
+        'state.emptyTitle': 'Belum ada data',
+        'pagination.summary': 'Halaman {current} dari {last}',
+        'pagination.total': '({total} total)',
+        'pagination.previous': 'Halaman sebelumnya',
+        'pagination.next': 'Halaman berikutnya',
+        'csv.importTitle': 'Impor {resource} dari CSV',
+        'csv.uploadFile': 'Unggah File CSV',
+        'csv.pasteContent': 'Atau Tempel Konten CSV',
+        'csv.validationPreview': 'Pratinjau Validasi:',
+        'csv.previewSummary': '{valid} baris valid, {errors} galat.',
+        'csv.validateBtn': 'Validasi Pratinjau',
+        'csv.importBtn': 'Impor Sekarang',
+        'comments.title': 'Diskusi & @Sebutan',
+        'comments.empty': 'Belum ada komentar. Ketik @ untuk menyebut rekan atau penyetuju.',
+        'comments.placeholder': 'Tambahkan komentar... Gunakan @nama untuk memberi tahu',
+        'comments.postBtn': 'Kirim Komentar',
+        'comments.loadError': 'Gagal memuat komentar.',
+        'notFound.title': 'Halaman Tidak Ditemukan',
+        'notFound.message': 'Halaman yang Anda minta tidak tersedia atau Anda tidak memiliki akses.',
+        'notFound.goBack': 'Kembali',
+        'notFound.returnHome': 'Kembali ke Dasbor',
+
         // Common
         'common.cancel': 'Batal',
+        'common.confirm': 'Konfirmasi',
         'common.save': 'Simpan',
         'common.close': 'Tutup',
         'common.loading': 'Memuat...',
         'common.clear': 'Hapus',
+        'common.retry': 'Coba Lagi',
+        'common.back': 'Kembali',
+        'common.details': 'Detail',
+        'common.navigate': 'Navigasi',
     },
 };
 
 const currentLocale = ref<Locale>((localStorage.getItem('boxq_locale') as Locale) || 'en');
+
+function interpolate(template: string, params?: Record<string, string | number>): string {
+    if (!params) return template;
+    return template.replace(/\{(\w+)\}/g, (_match, name: string) =>
+        params[name] !== undefined ? String(params[name]) : `{${name}}`
+    );
+}
 
 export function useI18n() {
     const setLocale = (next: Locale) => {
@@ -251,13 +599,32 @@ export function useI18n() {
         localStorage.setItem('boxq_locale', next);
     };
 
-    const t = (key: string, fallback?: string): string => {
-        return messages[currentLocale.value]?.[key] ?? messages.en[key] ?? fallback ?? key;
+    const t = (
+        key: string,
+        paramsOrFallback?: string | Record<string, string | number>,
+        fallback?: string
+    ): string => {
+        const params = typeof paramsOrFallback === 'object' && paramsOrFallback !== null ? paramsOrFallback : undefined;
+        const resolvedFallback = typeof paramsOrFallback === 'string' ? paramsOrFallback : fallback;
+        const raw = messages[currentLocale.value]?.[key] ?? messages.en[key] ?? resolvedFallback ?? key;
+        return interpolate(raw, params);
+    };
+
+    const translateStatus = (status?: string | null): string => {
+        if (!status) return '';
+        return t(`status.${status}`, status);
+    };
+
+    const translateFulfillment = (status?: string | null): string => {
+        const normalized = status || 'Pending';
+        return t(`fulfillment.${normalized}`, normalized);
     };
 
     return {
         locale: currentLocale,
         setLocale,
         t,
+        translateStatus,
+        translateFulfillment,
     };
 }

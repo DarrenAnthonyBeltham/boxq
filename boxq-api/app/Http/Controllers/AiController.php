@@ -12,8 +12,12 @@ class AiController extends Controller
 {
     public function __construct(private readonly AiProcurementService $ai) {}
 
-    public function approvalSummary(Requisition $requisition): JsonResponse
+    public function approvalSummary(Request $request, Requisition $requisition): JsonResponse
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         $this->authorize('view', $requisition);
 
         return response()->json($this->ai->approvalSummary($requisition));
@@ -28,6 +32,10 @@ class AiController extends Controller
 
     public function nlSpendQuery(Request $request): JsonResponse
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         $validated = $request->validate([
             'query' => ['required', 'string', 'min:3', 'max:500'],
         ]);
@@ -37,6 +45,10 @@ class AiController extends Controller
 
     public function recommendVendors(Request $request): JsonResponse
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         $validated = $request->validate([
             'items' => ['nullable', 'array'],
             'items.*' => ['string', 'max:255'],

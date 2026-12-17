@@ -18,6 +18,10 @@ class SearchController extends Controller
         $q = trim((string) $request->query('q', ''));
         $user = $request->user();
 
+        if ($user->isVendor()) {
+            return response()->json(['results' => []]);
+        }
+
         if ($q === '' || strlen($q) < 2) {
             return response()->json(['results' => []]);
         }
@@ -32,11 +36,19 @@ class SearchController extends Controller
                 ->orWhere('vendor_account_name', 'like', "%{$q}%");
         });
 
-        if (! $user->isAdmin() && ! $user->isFinance() && ! $user->isVp()) {
-            if ($user->isManager()) {
+        if (! $user->isAdmin()) {
+            if ($user->isFinance() || $user->isVp()) {
+                $reqQuery->where(function ($b) use ($user) {
+                    $b->where('status', '!=', Requisition::STATUS_DRAFT)
+                        ->orWhere('user_id', (string) $user->getKey());
+                });
+            } elseif ($user->isManager()) {
                 $departments = array_values(array_unique(array_merge([$user->department], $user->delegatedDepartments())));
                 $reqQuery->where(function ($b) use ($departments, $user) {
-                    $b->whereIn('department', $departments)->orWhere('user_id', (string) $user->getKey());
+                    $b->where(function ($d) use ($departments) {
+                        $d->whereIn('department', $departments)
+                            ->where('status', '!=', Requisition::STATUS_DRAFT);
+                    })->orWhere('user_id', (string) $user->getKey());
                 });
             } else {
                 $reqQuery->where('user_id', (string) $user->getKey());
@@ -117,11 +129,19 @@ class SearchController extends Controller
                 ];
             }
 
-            foreach (Invoice::query()
+            $invQuery = Invoice::query()
                 ->where(function ($b) use ($q) {
                     $b->where('invoice_number', 'like', "%{$q}%")
                         ->orWhere('vendor_name', 'like', "%{$q}%");
-                })
+                });
+
+            if ($user->isManager()) {
+                $allowedDepts = array_values(array_unique(array_merge([$user->department], $user->delegatedDepartments())));
+                $allowedReqIds = Requisition::query()->whereIn('department', $allowedDepts)->pluck('_id')->map(fn ($id) => (string) $id)->all();
+                $invQuery->whereIn('requisition_id', $allowedReqIds);
+            }
+
+            foreach ($invQuery
                 ->limit(5)
                 ->get() as $inv) {
                 $results[] = [

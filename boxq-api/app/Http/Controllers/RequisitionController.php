@@ -50,22 +50,32 @@ class RequisitionController extends Controller
         $user = $request->user();
         $query = Requisition::query();
 
-        if ($user->isAdmin() || $user->isFinance() || $user->isVp()) {
+        $uid = (string) $user->getKey();
+        if ($user->isAdmin()) {
             // Full visibility.
+        } elseif ($user->isFinance() || $user->isVp()) {
+            $query->where(function ($builder) use ($uid) {
+                $builder->where('status', '!=', Requisition::STATUS_DRAFT)
+                    ->orWhere('user_id', $uid);
+            });
         } elseif ($user->isManager()) {
             $departments = array_values(array_unique(array_merge(
                 [$user->department],
                 $user->delegatedDepartments()
             )));
 
-            $query->where(function ($builder) use ($departments, $user) {
+            $query->where(function ($builder) use ($departments, $uid) {
                 $builder->where(function ($inner) use ($departments) {
                     $inner->whereIn('department', $departments)
                         ->where('status', '!=', Requisition::STATUS_DRAFT);
-                })->orWhere('user_id', (string) $user->getKey());
+                })->orWhere('user_id', $uid)
+                    ->orWhere('approval_workflow.steps.eligible_approver_ids', $uid);
             });
         } else {
-            $query->where('user_id', (string) $user->getKey());
+            $query->where(function ($builder) use ($uid) {
+                $builder->where('user_id', $uid)
+                    ->orWhere('approval_workflow.steps.eligible_approver_ids', $uid);
+            });
         }
 
         if ($request->filled('search')) {
@@ -108,7 +118,7 @@ class RequisitionController extends Controller
         $category = isset($validated['category']) && $validated['category'] !== '' ? (string) $validated['category'] : null;
 
         if ($status === Requisition::STATUS_PENDING) {
-            $budget = $this->budgets->check($user->department, $calculation['total_price_usd'], $category);
+            $budget = $this->budgets->check((string) $user->department, $calculation['total_price_usd'], $category);
 
             if ($budget['hard_block']) {
                 return response()->json([
@@ -172,7 +182,7 @@ class RequisitionController extends Controller
         $category = isset($validated['category']) && $validated['category'] !== '' ? (string) $validated['category'] : null;
 
         if ($status === Requisition::STATUS_PENDING) {
-            $budget = $this->budgets->check($user->department, $calculation['total_price_usd'], $category);
+            $budget = $this->budgets->check((string) $user->department, $calculation['total_price_usd'], $category);
 
             if ($budget['hard_block']) {
                 return response()->json([
@@ -373,7 +383,11 @@ class RequisitionController extends Controller
     {
         $this->authorize('view', $requisition);
 
-        $purchaseOrder = PurchaseOrder::query()->where('requisition_id', (string) $requisition->getKey())->first();
+        $purchaseOrder = PurchaseOrder::query()
+            ->where('requisition_id', (string) $requisition->getKey())
+            ->where('status', '!=', PurchaseOrder::STATUS_CANCELLED)
+            ->orderBy('created_at', 'desc')
+            ->first();
         /** @var FilesystemAdapter $disk */
         $disk = Storage::disk(config('boxq.attachments.disk'));
 
@@ -472,39 +486,30 @@ class RequisitionController extends Controller
             return response()->json(['message' => 'Vendor email is missing from this requisition.'], 422);
         }
 
-        $purchaseOrder = PurchaseOrder::query()->where('requisition_id', (string) $requisition->getKey())->first();
+        $purchaseOrder = PurchaseOrder::query()
+            ->where('requisition_id', (string) $requisition->getKey())
+            ->where('status', '!=', PurchaseOrder::STATUS_CANCELLED)
+            ->orderBy('created_at', 'desc')
+            ->first();
 
         if (! $purchaseOrder) {
             return response()->json(['message' => 'Generate a purchase order before emailing the vendor.'], 422);
         }
 
-        $vendor = Vendor::query()->find($purchaseOrder->vendor_id)
-            ?? Vendor::query()->where('email', $requisition->vendor_email)->first();
-
-        if (! $vendor) {
-            return response()->json(['message' => 'Vendor record not found.'], 422);
-        }
-
         try {
-            Mail::to($vendor->email)->queue(new PurchaseOrderMail($purchaseOrder, $requisition, $vendor));
-        } catch (\Throwable $e) {
-            Log::error('Failed to queue PO email to vendor.', [
-                'requisition_id' => (string) $requisition->getKey(),
-                'vendor_email' => $vendor->email,
-                'error' => $e->getMessage(),
-            ]);
+            $this->purchaseOrders->send($purchaseOrder, $request->user(), $request->ip());
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
         }
 
         Notification::create([
             'user_id' => (string) $request->user()->getKey(),
             'title' => 'PO Sent to Vendor',
-            'message' => 'Purchase Order emailed to '.$vendor->email,
+            'message' => 'Purchase Order emailed to '.$requisition->vendor_email,
             'type' => 'success',
             'link' => '/requisition/'.$requisition->getKey(),
             'is_read' => false,
         ]);
-
-        $this->logActivity($requisition, $request->user(), 'Emailed PO to Vendor', $request->ip());
 
         return response()->json(['message' => 'PO sent successfully.']);
     }
@@ -557,21 +562,38 @@ class RequisitionController extends Controller
             return response()->json(['message' => 'An invoice cannot be attached in the current status.'], 422);
         }
 
-        if ($requisition->invoice_attachment) {
-            Storage::disk(config('boxq.attachments.disk'))->delete($requisition->invoice_attachment);
+        $validated = $request->validated();
+
+        if ($requisition->status === Requisition::STATUS_APPROVED) {
+            if ($requisition->invoice_attachment) {
+                Storage::disk(config('boxq.attachments.disk'))->delete($requisition->invoice_attachment);
+            }
+            $requisition->invoice_attachment = $request->file('invoice')->store('invoices', config('boxq.attachments.disk'));
+            $requisition->invoice_amount = (float) $validated['invoice_amount'];
+            $requisition->vendor_bank_code = $validated['vendor_bank_code'];
+            $requisition->vendor_account_number = $validated['vendor_account_number'];
+            $requisition->vendor_account_name = $validated['vendor_account_name'];
+            $requisition->save();
+        } else {
+            try {
+                app(\App\Services\InvoiceService::class)->createAndMatch(
+                    $requisition,
+                    $request->user(),
+                    [
+                        'invoice_number' => $request->input('invoice_number') ?: ('INV-'.strtoupper(substr((string) $requisition->getKey(), -6)).'-'.now()->format('ymdHis')),
+                        'total_amount' => (float) $validated['invoice_amount'],
+                        'vendor_bank_code' => $validated['vendor_bank_code'],
+                        'vendor_account_number' => $validated['vendor_account_number'],
+                        'vendor_account_name' => $validated['vendor_account_name'],
+                    ],
+                    $request->file('invoice')
+                );
+            } catch (DomainException $e) {
+                return response()->json(['message' => $e->getMessage()], 422);
+            }
         }
 
-        $requisition->invoice_attachment = $request->file('invoice')->store(
-            'invoices',
-            config('boxq.attachments.disk')
-        );
-        $requisition->invoice_amount = (float) $request->validated('invoice_amount');
-        $requisition->vendor_bank_code = $request->validated('vendor_bank_code');
-        $requisition->vendor_account_number = $request->validated('vendor_account_number');
-        $requisition->vendor_account_name = $request->validated('vendor_account_name');
-        $requisition->save();
-
-        $this->notifier->invoiceUploaded($requisition, (string) $request->user()->name);
+        $this->notifier->invoiceUploaded($requisition->fresh(), (string) $request->user()->name);
         $this->logActivity($requisition, $request->user(), 'Uploaded Invoice', $request->ip());
 
         return response()->json(new RequisitionResource($requisition->fresh()));

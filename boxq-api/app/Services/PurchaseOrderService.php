@@ -53,6 +53,13 @@ class PurchaseOrderService
             'department' => $requisition->department,
             'currency' => $requisition->currency,
             'status' => PurchaseOrder::STATUS_GENERATED,
+            'fulfillment_status' => PurchaseOrder::FULFILLMENT_PENDING,
+            'fulfillment_history' => [[
+                'status' => PurchaseOrder::FULFILLMENT_PENDING,
+                'actor' => $actor->name,
+                'notes' => "PO {$poNumber} generated.",
+                'timestamp' => now()->toISOString(),
+            ]],
             'subtotal' => (float) ($requisition->subtotal ?? $requisition->total_price),
             'tax_amount' => (float) ($requisition->tax_amount ?? 0),
             'total_amount' => (float) $requisition->total_price,
@@ -64,14 +71,36 @@ class PurchaseOrderService
         $this->renderAndStorePdf($po, $requisition, $vendor);
         $po->save();
 
+        // Update matching active contract utilized_spend when applicable
+        $activeContract = \App\Models\Contract::query()
+            ->where('vendor_id', (string) $vendor->getKey())
+            ->where('status', \App\Models\Contract::STATUS_ACTIVE)
+            ->first();
+        if ($activeContract) {
+            $activeContract->utilized_spend = round((float) ($activeContract->utilized_spend ?? 0.0) + (float) $po->total_amount, 2);
+            $activeContract->save();
+        }
+
         $requisition->vendor_account_name = $vendor->name;
         $requisition->vendor_email = $vendor->email;
         $requisition->vendor_address = $vendor->address;
         $requisition->vendor_tax_id = $vendor->tax_id;
         $requisition->vendor_payment_terms = $vendor->payment_terms;
+        $requisition->po_number = $poNumber;
+        $requisition->fulfillment_status = Requisition::FULFILLMENT_PENDING;
+        $requisition->fulfillment_history = $po->fulfillment_history;
         $requisition->status = Requisition::STATUS_PO_CREATED;
         $requisition->po_issued_at = now();
         $requisition->save();
+
+        app(WebhookDispatcher::class)->dispatchEvent('po.created', [
+            'purchase_order_id' => (string) $po->getKey(),
+            'po_number' => $po->po_number,
+            'vendor_name' => $vendor->name,
+            'total_amount' => (float) $po->total_amount,
+            'currency' => (string) $po->currency,
+            'summary' => "PO {$po->po_number} created for {$vendor->name} ({$po->currency} {$po->total_amount}).",
+        ]);
 
         return $po;
     }
@@ -146,10 +175,30 @@ class PurchaseOrderService
             ? $this->buildLineItems($changes['items'], $previousReceivedByLineId)
             : $previousItems;
 
+        foreach ($newItems as $nItem) {
+            $lid = (string) ($nItem['line_id'] ?? '');
+            $received = (float) ($previousReceivedByLineId[$lid] ?? $nItem['received_qty'] ?? 0);
+            if ((float) $nItem['qty'] + 0.0001 < $received) {
+                throw new DomainException("Cannot reduce quantity of '{$nItem['name']}' below already received quantity ({$received}).");
+            }
+        }
+
         $newSubtotal = round((float) collect($newItems)->sum(fn ($i) => (float) $i['qty'] * (float) $i['unit_price']), 2);
         $taxRate = $requisition->has_tax ? (float) config('boxq.tax.rate', 0.11) : 0.0;
         $newTax = round($newSubtotal * $taxRate, 2);
         $newTotal = round($newSubtotal + $newTax, 2);
+        $delta = round($newTotal - $previousTotal, 2);
+
+        if ($delta > 0.01) {
+            $fxRate = max(1.0, (float) ($requisition->exchange_rate ?: config('boxq.currency.default_idr_rate', 15500)));
+            $deltaUsd = strtoupper((string) ($po->currency ?: $requisition->currency ?: 'USD')) === 'IDR'
+                ? round($delta / $fxRate, 2)
+                : $delta;
+            $budgetCheck = app(BudgetService::class)->check((string) $requisition->department, $deltaUsd, $requisition->category);
+            if (! empty($budgetCheck['is_hard_blocked'])) {
+                throw new DomainException('PO amendment exceeds the remaining department budget.');
+            }
+        }
 
         $amendments = is_array($po->amendments) ? $po->amendments : [];
         $amendments[] = [
@@ -192,6 +241,30 @@ class PurchaseOrderService
 
         $this->renderAndStorePdf($po, $requisition, $vendor);
         $po->save();
+
+        // Sync updated totals & items back to Requisition so payments & budgets remain consistent
+        $fxRate = max(1.0, (float) ($requisition->exchange_rate ?: config('boxq.currency.default_idr_rate', 15500)));
+        $requisition->items = array_map(fn ($i) => [
+            'name' => $i['name'],
+            'qty' => $i['qty'],
+            'price' => $i['unit_price'],
+        ], $newItems);
+        $requisition->subtotal = $newSubtotal;
+        $requisition->tax_amount = $newTax;
+        $requisition->total_price = $newTotal;
+        $requisition->total_price_usd = strtoupper((string) ($requisition->currency ?: 'USD')) === 'IDR'
+            ? round($newTotal / $fxRate, 2)
+            : $newTotal;
+        $requisition->save();
+
+        // Re-evaluate any open invoices against the amended PO terms
+        $openInvoices = \App\Models\Invoice::query()
+            ->where('purchase_order_id', (string) $po->getKey())
+            ->whereIn('status', [\App\Models\Invoice::STATUS_SUBMITTED, \App\Models\Invoice::STATUS_APPROVED_FOR_PAYMENT])
+            ->get();
+        foreach ($openInvoices as $inv) {
+            app(InvoiceService::class)->rematch($inv);
+        }
 
         AuditLog::create([
             'requisition_id' => (string) $requisition->getKey(),
@@ -237,6 +310,17 @@ class PurchaseOrderService
         $po->status = PurchaseOrder::STATUS_ACKNOWLEDGED;
         $po->acknowledged_at = now();
         $po->acknowledged_by_vendor_id = (string) $vendorUser->getKey();
+        if (in_array($po->fulfillment_status, [null, '', PurchaseOrder::FULFILLMENT_PENDING], true)) {
+            $po->fulfillment_status = PurchaseOrder::FULFILLMENT_ACKNOWLEDGED;
+        }
+        $history = is_array($po->fulfillment_history) ? $po->fulfillment_history : [];
+        $history[] = [
+            'status' => PurchaseOrder::FULFILLMENT_ACKNOWLEDGED,
+            'actor' => $vendorUser->name.' (Vendor)',
+            'notes' => 'PO electronically signed and acknowledged.',
+            'timestamp' => now()->toISOString(),
+        ];
+        $po->fulfillment_history = $history;
         $po->vendor_signature = [
             'signer_name' => strip_tags((string) $signature['signer_name']),
             'signer_title' => isset($signature['signer_title']) ? strip_tags((string) $signature['signer_title']) : null,
@@ -257,6 +341,10 @@ class PurchaseOrderService
         $po->save();
 
         if ($requisition) {
+            $requisition->fulfillment_status = $po->fulfillment_status;
+            $requisition->fulfillment_history = $po->fulfillment_history;
+            $requisition->save();
+
             AuditLog::create([
                 'requisition_id' => (string) $requisition->getKey(),
                 'user_id' => (string) $vendorUser->getKey(),
@@ -275,6 +363,134 @@ class PurchaseOrderService
                     'is_read' => false,
                 ]);
             }
+        }
+
+        return $po;
+    }
+
+    /**
+     * Update shipment / fulfillment status on a PO and sync to its linked Requisition.
+     *
+     * @param  array<string, mixed>  $payload
+     */
+    public function updateFulfillment(
+        PurchaseOrder $po,
+        User $actor,
+        array $payload,
+        ?string $ip = null
+    ): PurchaseOrder {
+        if ($actor->isVendor()) {
+            $poEmail = (string) ($po->vendor_email ?? '');
+            if ($poEmail === '') {
+                $req = Requisition::query()->find($po->requisition_id);
+                $poEmail = (string) ($req?->vendor_email ?? '');
+            }
+            if ($poEmail === '' || strcasecmp($poEmail, (string) $actor->email) !== 0) {
+                throw new DomainException('You are not authorized to update fulfillment for this purchase order.');
+            }
+        }
+
+        if (in_array($po->status, [PurchaseOrder::STATUS_CLOSED, PurchaseOrder::STATUS_CANCELLED], true)) {
+            throw new DomainException('Fulfillment cannot be updated for a closed or cancelled purchase order.');
+        }
+
+        $targetStatus = (string) ($payload['fulfillment_status'] ?? '');
+        $allowedTargets = $actor->isVendor()
+            ? [PurchaseOrder::FULFILLMENT_PREPARING, PurchaseOrder::FULFILLMENT_SHIPPED]
+            : [
+                PurchaseOrder::FULFILLMENT_PENDING,
+                PurchaseOrder::FULFILLMENT_ACKNOWLEDGED,
+                PurchaseOrder::FULFILLMENT_PREPARING,
+                PurchaseOrder::FULFILLMENT_SHIPPED,
+                PurchaseOrder::FULFILLMENT_PARTIALLY_DELIVERED,
+                PurchaseOrder::FULFILLMENT_DELIVERED,
+            ];
+
+        if (! in_array($targetStatus, $allowedTargets, true)) {
+            throw new DomainException("Invalid fulfillment status transition to '{$targetStatus}'.");
+        }
+
+        $carrier = isset($payload['shipping_carrier']) ? trim(strip_tags((string) $payload['shipping_carrier'])) : (string) ($po->shipping_carrier ?? '');
+        $tracking = isset($payload['tracking_number']) ? trim(strip_tags((string) $payload['tracking_number'])) : (string) ($po->tracking_number ?? '');
+
+        if ($targetStatus === PurchaseOrder::FULFILLMENT_SHIPPED && ($carrier === '' || $tracking === '')) {
+            throw new DomainException('Shipping carrier and tracking number are required when marking an order as Shipped.');
+        }
+
+        $previousStatus = (string) ($po->fulfillment_status ?: PurchaseOrder::FULFILLMENT_PENDING);
+        $notes = isset($payload['fulfillment_notes']) ? trim(strip_tags((string) $payload['fulfillment_notes'])) : null;
+        $eta = isset($payload['expected_delivery_date']) && $payload['expected_delivery_date'] !== ''
+            ? (string) $payload['expected_delivery_date']
+            : $po->expected_delivery_date;
+
+        $po->fulfillment_status = $targetStatus;
+        if ($carrier !== '') {
+            $po->shipping_carrier = $carrier;
+        }
+        if ($tracking !== '') {
+            $po->tracking_number = $tracking;
+        }
+        if ($eta) {
+            $po->expected_delivery_date = $eta;
+        }
+        if ($notes !== null && $notes !== '') {
+            $po->fulfillment_notes = $notes;
+        }
+        if ($targetStatus === PurchaseOrder::FULFILLMENT_SHIPPED && ! $po->shipped_at) {
+            $po->shipped_at = now();
+        }
+        if ($targetStatus === PurchaseOrder::FULFILLMENT_DELIVERED && ! $po->delivered_at) {
+            $po->delivered_at = now();
+        }
+
+        $actorLabel = $actor->isVendor() ? $actor->name.' (Vendor)' : $actor->name;
+        $history = is_array($po->fulfillment_history) ? $po->fulfillment_history : [];
+        $history[] = [
+            'status' => $targetStatus,
+            'actor' => $actorLabel,
+            'carrier' => $carrier !== '' ? $carrier : null,
+            'tracking_number' => $tracking !== '' ? $tracking : null,
+            'expected_delivery_date' => $eta ?: null,
+            'notes' => $notes ?: null,
+            'timestamp' => now()->toISOString(),
+        ];
+        $po->fulfillment_history = $history;
+        $po->save();
+
+        $requisition = Requisition::query()->find($po->requisition_id);
+        if ($requisition) {
+            $requisition->po_number = $po->po_number;
+            $requisition->fulfillment_status = $po->fulfillment_status;
+            $requisition->shipping_carrier = $po->shipping_carrier;
+            $requisition->tracking_number = $po->tracking_number;
+            $requisition->expected_delivery_date = $po->expected_delivery_date;
+            $requisition->shipped_at = $po->shipped_at;
+            $requisition->delivered_at = $po->delivered_at;
+            $requisition->fulfillment_notes = $po->fulfillment_notes;
+            $requisition->fulfillment_history = $po->fulfillment_history;
+            $requisition->save();
+
+            AuditLog::create([
+                'requisition_id' => (string) $requisition->getKey(),
+                'user_id' => (string) $actor->getKey(),
+                'user_name' => $actorLabel,
+                'ip_address' => $ip,
+                'action' => "Fulfillment Updated: {$targetStatus} ({$po->po_number})",
+                'changes' => [
+                    'fulfillment_status' => ['old' => $previousStatus, 'new' => $targetStatus],
+                    'tracking_number' => ['old' => null, 'new' => $tracking ?: null],
+                ],
+            ]);
+
+            $trackingSuffix = $tracking !== '' ? " ({$carrier}: {$tracking})" : '';
+            Notification::create([
+                'user_id' => (string) $requisition->user_id,
+                'title' => "Order {$targetStatus}: {$po->po_number}",
+                'message' => "{$actorLabel} updated fulfillment to {$targetStatus}{$trackingSuffix}.",
+                'type' => $targetStatus === PurchaseOrder::FULFILLMENT_SHIPPED ? 'success' : 'info',
+                'link' => '/requisition/'.$requisition->getKey(),
+                'is_read' => false,
+            ]);
         }
 
         return $po;
@@ -308,13 +524,36 @@ class PurchaseOrderService
             throw new DomainException("Cannot cancel purchase order from status '{$po->status}'.");
         }
 
-        $hasCompletedPayment = Payment::query()
+        $hasBlockingPayment = Payment::query()
             ->where('requisition_id', (string) $po->requisition_id)
-            ->where('status', Payment::STATUS_COMPLETED)
+            ->whereIn('status', [
+                Payment::STATUS_SCHEDULED,
+                Payment::STATUS_PENDING,
+                Payment::STATUS_PROCESSING,
+                Payment::STATUS_COMPLETED,
+                Payment::STATUS_RECONCILED,
+            ])
             ->exists();
 
-        if ($hasCompletedPayment) {
-            throw new DomainException('Cannot cancel a purchase order that already has completed payments.');
+        if ($hasBlockingPayment) {
+            throw new DomainException('Cannot cancel a purchase order that has scheduled, processing, or completed payments.');
+        }
+
+        $hasActiveInvoice = \App\Models\Invoice::query()
+            ->where('purchase_order_id', (string) $po->getKey())
+            ->where('status', '!=', \App\Models\Invoice::STATUS_DISPUTED)
+            ->exists();
+
+        if ($hasActiveInvoice) {
+            throw new DomainException('Cannot cancel a purchase order with active invoices on file.');
+        }
+
+        $hasReceipts = \App\Models\GoodsReceipt::query()
+            ->where('purchase_order_id', (string) $po->getKey())
+            ->exists();
+
+        if ($hasReceipts) {
+            throw new DomainException('Cannot cancel a purchase order that already has goods receipts recorded.');
         }
 
         $po->status = PurchaseOrder::STATUS_CANCELLED;
@@ -328,6 +567,8 @@ class PurchaseOrderService
             if ($requisition->status === Requisition::STATUS_PO_CREATED) {
                 $requisition->status = Requisition::STATUS_APPROVED;
                 $requisition->po_issued_at = null;
+                $requisition->po_number = null;
+                $requisition->fulfillment_status = null;
                 $requisition->save();
             }
         }

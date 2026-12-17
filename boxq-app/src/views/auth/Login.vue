@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import { useAuthStore } from '../../stores/auth';
 import { useI18n } from '../../i18n';
 import AuthLayout from '../../layouts/AuthLayout.vue';
@@ -36,12 +35,26 @@ const totpCode = ref('');
 const recoveryCode = ref('');
 
 onMounted(async () => {
-    // Handle SSO redirect callback (?sso_token=... or ?sso_error=...)
+    // Handle SSO redirect callback (?sso_code=..., legacy ?sso_token=..., or ?sso_error=...)
+    const ssoCode = route.query.sso_code as string | undefined;
     const ssoToken = route.query.sso_token as string | undefined;
     const ssoError = route.query.sso_error as string | undefined;
 
     if (ssoError) {
         errorMessage.value = ssoError;
+    } else if (ssoCode) {
+        loading.value = true;
+        try {
+            const res = await api.post('/auth/sso/exchange', { code: ssoCode });
+            const user = res.data.user;
+            authStore.setAuth(user, res.data.token);
+            router.replace(user?.role === 'vendor' ? '/vendor/dashboard' : '/');
+            return;
+        } catch (error) {
+            errorMessage.value = extractApiError(error, 'SSO login code is invalid or expired. Please sign in again.');
+        } finally {
+            loading.value = false;
+        }
     } else if (ssoToken) {
         loading.value = true;
         try {
@@ -49,8 +62,9 @@ onMounted(async () => {
             const meRes = await api.get('/user', {
                 headers: { Authorization: `Bearer ${ssoToken}` },
             });
-            authStore.setAuth(meRes.data.data || meRes.data, ssoToken);
-            router.replace('/');
+            const user = meRes.data.data || meRes.data;
+            authStore.setAuth(user, ssoToken);
+            router.replace(user?.role === 'vendor' ? '/vendor/dashboard' : '/');
             return;
         } catch {
             localStorage.removeItem('token');
@@ -83,22 +97,9 @@ const handleLogin = async () => {
         }
 
         authStore.setAuth(response.data.user, response.data.token);
-        router.push('/');
+        router.push(response.data.user?.role === 'vendor' ? '/vendor/dashboard' : '/');
     } catch (error) {
-        if (axios.isAxiosError(error) && error.response) {
-            const status = error.response.status;
-            if (status === 404) {
-                errorMessage.value = 'No account found for this email address.';
-            } else if (status === 401) {
-                errorMessage.value = 'Incorrect password.';
-            } else if (status === 500) {
-                errorMessage.value = '500 Internal Server Error. Check backend logs.';
-            } else {
-                errorMessage.value = error.response.data?.message || 'Login failed. Please try again.';
-            }
-        } else {
-            errorMessage.value = 'Network error. Please check your connection.';
-        }
+        errorMessage.value = extractApiError(error, 'Invalid credentials or network error. Please try again.');
     } finally {
         loading.value = false;
     }
@@ -114,13 +115,9 @@ const handleTwoFactorVerify = async () => {
 
         const response = await api.post('/login/2fa', payload);
         authStore.setAuth(response.data.user, response.data.token);
-        router.push('/');
+        router.push(response.data.user?.role === 'vendor' ? '/vendor/dashboard' : '/');
     } catch (error) {
-        if (axios.isAxiosError(error) && error.response) {
-            errorMessage.value = error.response.data?.message || 'Invalid verification code.';
-        } else {
-            errorMessage.value = 'Network error. Please try again.';
-        }
+        errorMessage.value = extractApiError(error, 'Invalid verification code.');
     } finally {
         loading.value = false;
     }
@@ -135,9 +132,7 @@ const startSsoLogin = async (provider: SsoProvider) => {
             window.location.href = res.data.url;
         }
     } catch (error) {
-        errorMessage.value = axios.isAxiosError(error)
-            ? (error.response?.data?.message || `Unable to start ${provider.name} SSO.`)
-            : `Unable to start ${provider.name} SSO.`;
+        errorMessage.value = extractApiError(error, `Unable to start ${provider.name} SSO.`);
         loading.value = false;
     }
 };

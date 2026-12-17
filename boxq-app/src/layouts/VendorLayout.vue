@@ -1,8 +1,17 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
 import { useI18n } from '../i18n';
+import api from '../services/api';
+
+interface VendorNotification {
+    _id: string;
+    title: string;
+    message: string;
+    is_read: boolean;
+    created_at: string;
+}
 
 const router = useRouter();
 const route = useRoute();
@@ -15,6 +24,50 @@ const currentUser = computed(() => ({
     role: authStore.currentUser?.role || '',
 }));
 const isNavOpen = ref(false);
+const showNotifMenu = ref(false);
+const notifications = ref<VendorNotification[]>([]);
+let notifTimer: ReturnType<typeof setInterval> | null = null;
+
+const unreadCount = computed(() => notifications.value.filter(n => !n.is_read).length);
+
+const fetchNotifications = async () => {
+    try {
+        const res = await api.get('/notifications');
+        notifications.value = Array.isArray(res.data) ? res.data : [];
+    } catch {
+        // Non-fatal
+    }
+};
+
+const markAllAsRead = async () => {
+    try {
+        await api.post('/notifications/read');
+        notifications.value = notifications.value.map(n => ({ ...n, is_read: true }));
+        showNotifMenu.value = false;
+    } catch {
+        // Non-fatal
+    }
+};
+
+const closeMenus = (e: MouseEvent) => {
+    const target = e.target as HTMLElement;
+    if (!target.closest('.vendor-notif-container')) {
+        showNotifMenu.value = false;
+    }
+};
+
+onMounted(() => {
+    document.addEventListener('click', closeMenus);
+    if (authStore.isAuthenticated) {
+        fetchNotifications();
+        notifTimer = setInterval(fetchNotifications, 30000);
+    }
+});
+
+onUnmounted(() => {
+    document.removeEventListener('click', closeMenus);
+    if (notifTimer) clearInterval(notifTimer);
+});
 
 const handleLogout = async () => {
     await authStore.logout();
@@ -38,7 +91,7 @@ export default { name: 'VendorLayout' };
                     <div class="bg-primary rounded p-2 d-flex align-items-center justify-content-center">
                         <i class="fa-solid fa-handshake text-white fs-5" aria-hidden="true"></i>
                     </div>
-                    <span>BoxQ <span class="fw-light text-white-50">| Supplier Portal</span></span>
+                    <span>BoxQ <span class="fw-light text-white-50">| {{ t('vendor.portalLabel') }}</span></span>
                 </router-link>
 
                 <button
@@ -60,7 +113,17 @@ export default { name: 'VendorLayout' };
                                 :class="{ 'active bg-white bg-opacity-10': route.path === '/vendor/dashboard' }"
                                 @click="isNavOpen = false"
                             >
-                                <i class="fa-solid fa-file-invoice me-2" aria-hidden="true"></i>My Orders
+                                <i class="fa-solid fa-file-invoice me-2" aria-hidden="true"></i>{{ t('vendor.myOrders') }}
+                            </router-link>
+                        </li>
+                        <li class="nav-item">
+                            <router-link
+                                to="/vendor/account"
+                                class="nav-link px-3 rounded"
+                                :class="{ 'active bg-white bg-opacity-10': route.path === '/vendor/account' }"
+                                @click="isNavOpen = false"
+                            >
+                                <i class="fa-regular fa-user me-2" aria-hidden="true"></i>{{ t('header.myProfile', 'My Profile') }}
                             </router-link>
                         </li>
                     </ul>
@@ -70,6 +133,36 @@ export default { name: 'VendorLayout' };
                             <div class="text-white-50" style="font-size: 0.75rem;">{{ currentUser.email }}</div>
                         </div>
                         <div class="d-flex align-items-center gap-2">
+                            <div class="vendor-notif-container position-relative">
+                                <button
+                                    type="button"
+                                    class="btn btn-outline-light btn-sm position-relative"
+                                    aria-label="Notifications"
+                                    @click.stop="showNotifMenu = !showNotifMenu"
+                                >
+                                    <i class="fa-regular fa-bell" aria-hidden="true"></i>
+                                    <span v-if="unreadCount > 0" class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger" style="font-size: 0.6rem;">
+                                        {{ unreadCount }}
+                                    </span>
+                                </button>
+                                <div v-show="showNotifMenu" class="dropdown-menu dropdown-menu-end shadow border-0 mt-2 p-0 show" style="position: absolute; right: 0; top: 100%; width: min(320px, 85vw);">
+                                    <div class="p-2 px-3 bg-light border-bottom d-flex justify-content-between align-items-center">
+                                        <span class="fw-bold small text-dark">{{ t('header.notifications', 'Notifications') }}</span>
+                                        <button v-if="unreadCount > 0" type="button" class="btn btn-link btn-sm p-0 text-decoration-none" @click="markAllAsRead">
+                                            {{ t('header.markAllRead', 'Mark all as read') }}
+                                        </button>
+                                    </div>
+                                    <div style="max-height: 260px; overflow-y: auto;">
+                                        <div v-if="notifications.length === 0" class="p-3 text-center text-muted small">
+                                            {{ t('header.noNotifications', 'You have no notifications.') }}
+                                        </div>
+                                        <div v-for="n in notifications" :key="n._id" class="p-2 px-3 border-bottom small" :class="n.is_read ? 'bg-white' : 'bg-light'">
+                                            <div class="fw-bold text-dark">{{ n.title }}</div>
+                                            <div class="text-muted">{{ n.message }}</div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
                             <div class="btn-group btn-group-sm" role="group" aria-label="Language switcher">
                                 <button type="button" class="btn" :class="locale === 'en' ? 'btn-primary' : 'btn-outline-light'" @click="setLocale('en')">EN</button>
                                 <button type="button" class="btn" :class="locale === 'id' ? 'btn-primary' : 'btn-outline-light'" @click="setLocale('id')">ID</button>

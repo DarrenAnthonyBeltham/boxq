@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Requisition;
 use App\Models\User;
 use DomainException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 
 class RequisitionWorkflowService
@@ -68,10 +69,6 @@ class RequisitionWorkflowService
             return false;
         }
 
-        if ($user->isAdmin()) {
-            return true;
-        }
-
         if ((string) $requisition->user_id === (string) $user->getKey()) {
             return false;
         }
@@ -81,11 +78,15 @@ class RequisitionWorkflowService
         if (is_array($workflow) && isset($workflow['current_step_index'], $workflow['steps'][$workflow['current_step_index']])) {
             $step = $workflow['steps'][$workflow['current_step_index']];
 
-            // Prevent the same approver from voting twice on a parallel step.
+            // Prevent any user (including admins) from voting twice on a parallel step.
             foreach ((array) ($step['decisions'] ?? []) as $decision) {
                 if ((string) ($decision['user_id'] ?? '') === (string) $user->getKey()) {
                     return false;
                 }
+            }
+
+            if ($user->isAdmin()) {
+                return true;
             }
 
             $eligibleIds = array_map('strval', (array) ($step['eligible_approver_ids'] ?? []));
@@ -121,6 +122,10 @@ class RequisitionWorkflowService
             return false;
         }
 
+        if ($user->isAdmin()) {
+            return true;
+        }
+
         // Legacy fallback for requisitions created before the approval matrix snapshot existed.
         return match ($requisition->approval_stage) {
             self::STAGE_MANAGER => $user->isManager()
@@ -134,54 +139,68 @@ class RequisitionWorkflowService
 
     public function approve(Requisition $requisition, ?User $approver = null, ?string $reason = null): Requisition
     {
-        if (! $requisition->isPending()) {
-            throw new DomainException('This request is not awaiting approval.');
-        }
+        return Cache::lock('boxq:workflow:'.$requisition->getKey(), 10)->block(5, function () use ($requisition, $approver, $reason) {
+            $requisition->refresh();
 
-        $workflow = $requisition->approval_workflow;
+            if (! $requisition->isPending()) {
+                throw new DomainException('This request is not awaiting approval.');
+            }
 
-        if (is_array($workflow) && isset($workflow['current_step_index'], $workflow['steps'][$workflow['current_step_index']])) {
-            return $this->approveWorkflowStep($requisition, $workflow, $approver, $reason);
-        }
+            $workflow = $requisition->approval_workflow;
 
-        return $this->approveLegacy($requisition, $approver, $reason);
+            if (is_array($workflow) && isset($workflow['current_step_index'], $workflow['steps'][$workflow['current_step_index']])) {
+                return $this->approveWorkflowStep($requisition, $workflow, $approver, $reason);
+            }
+
+            return $this->approveLegacy($requisition, $approver, $reason);
+        });
     }
 
     public function reject(Requisition $requisition, ?User $approver = null, ?string $reason = null): Requisition
     {
-        if (! $requisition->isPending()) {
-            throw new DomainException('This request is not awaiting approval.');
-        }
+        return Cache::lock('boxq:workflow:'.$requisition->getKey(), 10)->block(5, function () use ($requisition, $approver, $reason) {
+            $requisition->refresh();
 
-        $workflow = $requisition->approval_workflow;
+            if (! $requisition->isPending()) {
+                throw new DomainException('This request is not awaiting approval.');
+            }
 
-        if (is_array($workflow) && isset($workflow['current_step_index'], $workflow['steps'][$workflow['current_step_index']])) {
-            $idx = $workflow['current_step_index'];
-            $workflow['steps'][$idx]['status'] = 'rejected';
-            $workflow['steps'][$idx]['completed_at'] = now()->toISOString();
-            $workflow['steps'][$idx]['decisions'][] = [
-                'user_id' => $approver ? (string) $approver->getKey() : 'email',
-                'user_name' => $approver?->name ?: 'Email Approver',
-                'decision' => 'rejected',
-                'reason' => $reason,
-                'decided_at' => now()->toISOString(),
-            ];
-            $workflow['current_step_index'] = null;
-            $requisition->approval_workflow = $workflow;
-        }
+            $workflow = $requisition->approval_workflow;
 
-        $this->appendHistory($requisition, (string) $requisition->approval_stage, 'rejected', $approver, $reason);
+            if (is_array($workflow) && isset($workflow['current_step_index'], $workflow['steps'][$workflow['current_step_index']])) {
+                $idx = $workflow['current_step_index'];
+                $workflow['steps'][$idx]['status'] = 'rejected';
+                $workflow['steps'][$idx]['completed_at'] = now()->toISOString();
+                $workflow['steps'][$idx]['decisions'][] = [
+                    'user_id' => $approver ? (string) $approver->getKey() : 'email',
+                    'user_name' => $approver?->name ?: 'Email Approver',
+                    'decision' => 'rejected',
+                    'reason' => $reason,
+                    'decided_at' => now()->toISOString(),
+                ];
+                $workflow['current_step_index'] = null;
+                $requisition->approval_workflow = $workflow;
+            }
 
-        $requisition->status = Requisition::STATUS_REJECTED;
-        $requisition->approval_stage = self::STAGE_REJECTED;
-        $requisition->reason = $reason ?: 'Rejected by '.($approver?->name ?: 'approver');
-        $this->clearToken($requisition);
-        $requisition->save();
-        $this->budgets->release($requisition);
+            $this->appendHistory($requisition, (string) $requisition->approval_stage, 'rejected', $approver, $reason);
 
-        $this->notifier->rejected($requisition);
+            $requisition->status = Requisition::STATUS_REJECTED;
+            $requisition->approval_stage = self::STAGE_REJECTED;
+            $requisition->reason = $reason ?: 'Rejected by '.($approver?->name ?: 'approver');
+            $this->clearToken($requisition);
+            $requisition->save();
+            $this->budgets->release($requisition);
 
-        return $requisition;
+            $this->notifier->rejected($requisition);
+            app(WebhookDispatcher::class)->dispatchEvent('requisition.rejected', [
+                'requisition_id' => (string) $requisition->getKey(),
+                'department' => $requisition->department,
+                'reason' => $requisition->reason,
+                'summary' => "Requisition #{$requisition->getKey()} rejected ({$requisition->reason}).",
+            ]);
+
+            return $requisition;
+        });
     }
 
     public function issueToken(Requisition $requisition): void
@@ -206,6 +225,18 @@ class RequisitionWorkflowService
         $idx = (int) $workflow['current_step_index'];
         $step = $workflow['steps'][$idx];
 
+        if ($approver === null && ($step['mode'] ?? 'serial') === 'parallel' && ($step['quorum'] ?? 'any') !== 'any') {
+            throw new DomainException('Parallel quorum approvals require signing in to BoxQ so each approver identity is verified.');
+        }
+
+        if ($approver !== null) {
+            foreach ((array) ($step['decisions'] ?? []) as $decision) {
+                if ((string) ($decision['user_id'] ?? '') === (string) $approver->getKey()) {
+                    throw new DomainException('You have already recorded a decision for this approval stage.');
+                }
+            }
+        }
+
         $step['decisions'][] = [
             'user_id' => $approver ? (string) $approver->getKey() : 'email',
             'user_name' => $approver?->name ?: 'Email Approver',
@@ -219,9 +250,12 @@ class RequisitionWorkflowService
         $stepStatus = $this->matcher->evaluateStepStatus($step);
 
         if ($stepStatus === 'pending') {
-            // Parallel quorum not yet complete; record partial vote and wait for remaining approvers.
+            // Parallel quorum not yet complete; record partial vote and invalidate any shared email token.
             $workflow['steps'][$idx] = $step;
             $requisition->approval_workflow = $workflow;
+            if ($approver === null) {
+                $this->clearToken($requisition);
+            }
             if ($reason) {
                 $requisition->reason = $reason;
             }
@@ -269,6 +303,13 @@ class RequisitionWorkflowService
 
         if ($requisition->status === Requisition::STATUS_APPROVED) {
             $this->notifier->approved($requisition);
+            app(WebhookDispatcher::class)->dispatchEvent('requisition.approved', [
+                'requisition_id' => (string) $requisition->getKey(),
+                'department' => $requisition->department,
+                'total_price' => (float) $requisition->total_price,
+                'currency' => (string) $requisition->currency,
+                'summary' => "Requisition #{$requisition->getKey()} approved ({$requisition->currency} {$requisition->total_price}).",
+            ]);
         } else {
             $nextStep = $workflow['steps'][$workflow['current_step_index']];
             $resolvedUsers = $this->matrix->resolveApproversForStage(
@@ -325,6 +366,13 @@ class RequisitionWorkflowService
 
         if ($requisition->status === Requisition::STATUS_APPROVED) {
             $this->notifier->approved($requisition);
+            app(WebhookDispatcher::class)->dispatchEvent('requisition.approved', [
+                'requisition_id' => (string) $requisition->getKey(),
+                'department' => $requisition->department,
+                'total_price' => (float) $requisition->total_price,
+                'currency' => (string) $requisition->currency,
+                'summary' => "Requisition #{$requisition->getKey()} approved ({$requisition->currency} {$requisition->total_price}).",
+            ]);
         } else {
             $this->notifier->stageAdvanced($requisition, (string) $requisition->approval_stage);
         }

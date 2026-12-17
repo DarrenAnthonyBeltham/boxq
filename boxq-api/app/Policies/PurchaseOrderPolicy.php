@@ -25,11 +25,11 @@ class PurchaseOrderPolicy
 
     public function create(User $user): bool
     {
-        return $user->isAdmin() || $user->isFinance();
+        return $user->isAdmin() || $user->isFinance() || $user->hasPermission('po.manage');
     }
 
     public function delete(User $user, PurchaseOrder $purchaseOrder): bool
     {
-        return $user->isAdmin();
+        return $user->isAdmin() || $user->hasPermission('po.manage');
     }
 }

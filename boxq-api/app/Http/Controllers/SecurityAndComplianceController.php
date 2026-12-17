@@ -15,7 +15,9 @@ use DomainException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 
 class SecurityAndComplianceController extends Controller
 {
@@ -66,7 +68,29 @@ class SecurityAndComplianceController extends Controller
 
     public function disableTwoFactor(Request $request): JsonResponse
     {
+        $validated = $request->validate([
+            'password' => ['nullable', 'string'],
+            'code' => ['nullable', 'string', 'size:6'],
+        ]);
+
         $user = $request->user();
+        $verified = false;
+
+        if (! empty($validated['password']) && Hash::check((string) $validated['password'], (string) $user->password)) {
+            $verified = true;
+        } elseif (! empty($validated['code']) && $user->two_factor_secret) {
+            $secret = decrypt($user->two_factor_secret);
+            if ($this->totp->verifyCode($secret, (string) $validated['code'])) {
+                $verified = true;
+            }
+        }
+
+        if (! $verified) {
+            return response()->json([
+                'message' => 'Please confirm your current password or a valid 6-digit authenticator code to disable 2FA.',
+            ], 422);
+        }
+
         $user->two_factor_enabled = false;
         $user->two_factor_secret = null;
         $user->two_factor_recovery_codes = null;
@@ -126,14 +150,43 @@ class SecurityAndComplianceController extends Controller
 
         if ($request->isMethod('get') && ! $request->expectsJson()) {
             $frontend = rtrim((string) config('boxq.frontend_url', 'http://localhost:5173'), '/');
+            $exchangeCode = Str::random(48);
+            Cache::put('sso_exchange:'.$exchangeCode, [
+                'token' => $plainTextToken,
+                'user_id' => (string) $user->getKey(),
+                'provider' => $provider,
+            ], now()->addSeconds(60));
 
-            return redirect()->away($frontend.'/login?sso_token='.urlencode($plainTextToken));
+            return redirect()->away($frontend.'/login?sso_code='.urlencode($exchangeCode));
         }
 
         return response()->json([
             'token' => $plainTextToken,
             'user' => new UserResource($user),
             'provider' => $provider,
+        ]);
+    }
+
+    public function exchangeSsoCode(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'code' => ['required', 'string', 'min:16', 'max:128'],
+        ]);
+
+        $payload = Cache::pull('sso_exchange:'.$validated['code']);
+        if (! is_array($payload) || empty($payload['token']) || empty($payload['user_id'])) {
+            return response()->json(['message' => 'SSO login code is invalid or has expired.'], 422);
+        }
+
+        $user = User::query()->find($payload['user_id']);
+        if (! $user || $user->is_active === false) {
+            return response()->json(['message' => 'User account is unavailable.'], 403);
+        }
+
+        return response()->json([
+            'token' => $payload['token'],
+            'user' => new UserResource($user),
+            'provider' => $payload['provider'] ?? 'sso',
         ]);
     }
 
@@ -184,8 +237,12 @@ class SecurityAndComplianceController extends Controller
     }
 
     // --- Granular Permissions ---
-    public function permissionsCatalog(): JsonResponse
+    public function permissionsCatalog(Request $request): JsonResponse
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         return response()->json([
             'permissions' => PermissionRegistry::ALL,
             'role_defaults' => [
@@ -216,8 +273,12 @@ class SecurityAndComplianceController extends Controller
     }
 
     // --- Multi-Entity Management ---
-    public function listEntities(): JsonResponse
+    public function listEntities(Request $request): JsonResponse
     {
+        if ($request->user()->isVendor()) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
         return response()->json(Entity::query()->orderBy('name')->get());
     }
 

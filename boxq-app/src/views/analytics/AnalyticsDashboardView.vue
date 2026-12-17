@@ -2,9 +2,9 @@
 import { ref, onMounted, computed } from 'vue';
 import { useRouter } from 'vue-router';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import { useAuthStore } from '../../stores/auth';
 import { useI18n } from '../../i18n';
 import { confirmDialog } from '../../composables/useDialog';
@@ -126,6 +126,8 @@ const authStore = useAuthStore();
 const { t } = useI18n();
 const canExportOrSchedule = computed(() => ['vp', 'finance', 'admin'].includes(authStore.userRole));
 const loading = ref(true);
+const loadError = ref<string | null>(null);
+const reportError = ref<string | null>(null);
 const isExporting = ref(false);
 const savingView = ref(false);
 const savingSchedule = ref(false);
@@ -236,11 +238,12 @@ const buildParams = () => ({
 
 const fetchDashboard = async () => {
     loading.value = true;
+    loadError.value = null;
     try {
         const res = await api.get('/analytics/dashboard', { params: buildParams() });
         stats.value = res.data;
-    } catch {
-        toast.error('Failed to load analytics data.');
+    } catch (e: unknown) {
+        loadError.value = extractApiError(e, 'Failed to load analytics data.');
     } finally {
         loading.value = false;
     }
@@ -249,11 +252,12 @@ const fetchDashboard = async () => {
 const fetchReport = async (slug = activeReportSlug.value) => {
     activeReportSlug.value = slug;
     reportLoading.value = true;
+    reportError.value = null;
     try {
         const res = await api.get(`/analytics/reports/${slug}`, { params: buildParams() });
         reportData.value = res.data;
-    } catch {
-        toast.error('Failed to load report.');
+    } catch (e: unknown) {
+        reportError.value = extractApiError(e, 'Failed to load report.');
     } finally {
         reportLoading.value = false;
     }
@@ -298,7 +302,7 @@ const exportFile = async (format: 'csv' | 'excel' | 'pdf') => {
         downloadBlob(new Blob([res.data]), `boxq_analytics_${filters.value.date_from}.${ext}`);
         toast.success(`${format.toUpperCase()} export downloaded.`);
     } catch (error: unknown) {
-        toast.error(axios.isAxiosError(error) ? (error.response?.data?.message || 'Export failed.') : 'Export failed.');
+        toast.error(extractApiError(error, 'Export failed.'));
     } finally {
         isExporting.value = false;
     }
@@ -342,6 +346,18 @@ const loadSavedView = (v: SavedView) => {
     Object.assign(filters.value, v.filters);
     applyFilters();
     toast.info(`Loaded view: ${v.name}`);
+};
+
+const deleteSavedView = async (v: SavedView) => {
+    const id = v.id || v._id;
+    if (!id) return;
+    try {
+        await api.delete(`/analytics/views/${id}`);
+        toast.success(`Deleted saved view "${v.name}".`);
+        await fetchViewsAndSchedules();
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to delete saved view.'));
+    }
 };
 
 const createSchedule = async () => {
@@ -443,6 +459,16 @@ const formatCurrency = (val: number) =>
 const reportRows = computed<Record<string, unknown>[]>(() => {
     if (!reportData.value) return [];
     return (reportData.value.rows as Record<string, unknown>[]) || [];
+});
+
+const reportBuckets = computed<Record<string, unknown> | null>(() => {
+    if (!reportData.value || !reportData.value.buckets || typeof reportData.value.buckets !== 'object') return null;
+    return reportData.value.buckets as Record<string, unknown>;
+});
+
+const reportOverdueRequests = computed<Record<string, unknown>[]>(() => {
+    if (!reportData.value || !Array.isArray(reportData.value.overdue_requests)) return [];
+    return reportData.value.overdue_requests as Record<string, unknown>[];
 });
 
 onMounted(async () => {
@@ -593,14 +619,27 @@ export default { name: 'AnalyticsDashboardView' };
 
             <div v-if="savedViews.length > 0" class="mt-2 pt-2 border-top d-flex align-items-center gap-2 flex-wrap small">
                 <span class="text-muted fw-bold">Saved Views:</span>
-                <button
+                <span
                     v-for="v in savedViews"
                     :key="v.id || v._id"
-                    @click="loadSavedView(v)"
-                    class="btn btn-sm btn-light border rounded-pill py-0 px-2"
+                    class="btn-group btn-group-sm"
                 >
-                    {{ v.name }}
-                </button>
+                    <button
+                        type="button"
+                        @click="loadSavedView(v)"
+                        class="btn btn-sm btn-light border rounded-start-pill py-0 px-2"
+                    >
+                        {{ v.name }}
+                    </button>
+                    <button
+                        type="button"
+                        @click="deleteSavedView(v)"
+                        class="btn btn-sm btn-light border border-start-0 rounded-end-pill py-0 px-2 text-danger"
+                        :aria-label="`Delete view ${v.name}`"
+                    >
+                        <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                    </button>
+                </span>
             </div>
         </div>
 
@@ -619,8 +658,8 @@ export default { name: 'AnalyticsDashboardView' };
 
         <!-- SECTION 1: OVERVIEW -->
         <div v-if="activeSection === 'overview'">
-            <div v-if="loading" class="text-center py-5"><div class="spinner-border text-primary"></div></div>
-            <div v-else>
+            <AsyncState :loading="loading" :error="loadError" @retry="fetchDashboard">
+                <div>
                 <div class="row g-3 mb-4">
                     <div class="col-md-4">
                         <div class="card border-0 shadow-sm bg-primary text-white h-100">
@@ -739,6 +778,7 @@ export default { name: 'AnalyticsDashboardView' };
                     </div>
                 </div>
             </div>
+            </AsyncState>
         </div>
 
         <!-- SECTION 2: 8 REPORTS -->
@@ -756,8 +796,8 @@ export default { name: 'AnalyticsDashboardView' };
             </div>
 
             <div class="card border-0 shadow-sm p-4">
-                <div v-if="reportLoading" class="text-center py-5"><div class="spinner-border text-primary"></div></div>
-                <div v-else-if="reportData">
+                <AsyncState :loading="reportLoading" :error="reportError" @retry="fetchReport(activeReportSlug)">
+                <div v-if="reportData">
                     <div v-if="reportData.summary" class="row g-2 mb-4">
                         <div v-for="(val, key) in (reportData.summary as Record<string, unknown>)" :key="key" class="col-md-3">
                             <div class="bg-light p-3 rounded">
@@ -767,24 +807,60 @@ export default { name: 'AnalyticsDashboardView' };
                         </div>
                     </div>
 
+                    <div v-if="reportBuckets" class="row g-2 mb-4">
+                        <div v-for="(val, key) in reportBuckets" :key="key" class="col-6 col-md-3">
+                            <div class="bg-light p-3 rounded border h-100">
+                                <div class="small text-muted text-uppercase fw-bold">{{ String(key).replace(/_/g, ' ') }}</div>
+                                <div class="fs-5 fw-bold text-dark mt-1">
+                                    {{ typeof val === 'number' ? formatCurrency(val) : (typeof val === 'object' && val !== null ? formatCurrency(Number((val as Record<string, unknown>).amount_usd ?? (val as Record<string, unknown>).total ?? 0)) : val) }}
+                                </div>
+                                <div v-if="typeof val === 'object' && val !== null && 'count' in (val as Record<string, unknown>)" class="small text-muted">
+                                    {{ (val as Record<string, unknown>).count }} invoice(s)
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
                     <div class="table-responsive" v-if="reportRows.length > 0">
                         <table class="table table-sm table-hover align-middle">
                             <thead class="bg-light small text-uppercase text-muted">
                                 <tr>
-                                    <th v-for="col in Object.keys(reportRows[0] || {}).slice(0, 8)" :key="col">{{ col.replace(/_/g, ' ') }}</th>
+                                    <th v-for="col in Object.keys(reportRows[0] || {})" :key="col">{{ col.replace(/_/g, ' ') }}</th>
                                 </tr>
                             </thead>
                             <tbody class="small">
                                 <tr v-for="(row, idx) in reportRows" :key="idx">
-                                    <td v-for="col in Object.keys(reportRows[0] || {}).slice(0, 8)" :key="col">
+                                    <td v-for="col in Object.keys(reportRows[0] || {})" :key="col">
                                         {{ Array.isArray(row[col]) ? (row[col] as string[]).join(', ') : (row[col] ?? '—') }}
                                     </td>
                                 </tr>
                             </tbody>
                         </table>
                     </div>
-                    <div v-else class="text-center text-muted py-4 small">No records matched this report for the current filter window.</div>
+
+                    <div v-if="reportOverdueRequests.length > 0" class="mt-4">
+                        <h6 class="fw-bold text-danger small text-uppercase mb-2">Overdue Approval Requests ({{ reportOverdueRequests.length }})</h6>
+                        <div class="table-responsive">
+                            <table class="table table-sm table-hover align-middle mb-0">
+                                <thead class="bg-light small text-uppercase text-muted">
+                                    <tr>
+                                        <th v-for="col in Object.keys(reportOverdueRequests[0] || {})" :key="col">{{ col.replace(/_/g, ' ') }}</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="small">
+                                    <tr v-for="(row, idx) in reportOverdueRequests" :key="idx">
+                                        <td v-for="col in Object.keys(reportOverdueRequests[0] || {})" :key="col">
+                                            {{ row[col] ?? '—' }}
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div v-if="reportRows.length === 0 && !reportBuckets && reportOverdueRequests.length === 0" class="text-center text-muted py-4 small">No records matched this report for the current filter window.</div>
                 </div>
+                </AsyncState>
             </div>
         </div>
 
@@ -881,6 +957,13 @@ export default { name: 'AnalyticsDashboardView' };
                     </div>
                     <div class="modal-body p-4">
                         <div class="mb-2"><label class="form-label small fw-bold text-secondary">Schedule Name</label><input v-model="scheduleForm.name" class="form-control form-control-sm" placeholder="Weekly CFO Spend Digest"></div>
+                        <div class="mb-2">
+                            <label class="form-label small fw-bold text-secondary">Report Type</label>
+                            <select v-model="scheduleForm.report_type" class="form-select form-select-sm">
+                                <option value="dashboard">Executive Dashboard Overview</option>
+                                <option v-for="tab in reportTabs" :key="tab.slug" :value="tab.slug">{{ tab.label }}</option>
+                            </select>
+                        </div>
                         <div class="row g-2 mb-2">
                             <div class="col-6">
                                 <label class="form-label small fw-bold text-secondary">Format</label>

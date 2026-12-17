@@ -33,6 +33,18 @@ class Requisition extends Model
 
     public const STATUS_RECONCILED = 'Reconciled';
 
+    public const FULFILLMENT_PENDING = 'Pending';
+
+    public const FULFILLMENT_ACKNOWLEDGED = 'Acknowledged';
+
+    public const FULFILLMENT_PREPARING = 'Preparing';
+
+    public const FULFILLMENT_SHIPPED = 'Shipped';
+
+    public const FULFILLMENT_PARTIALLY_DELIVERED = 'Partially Delivered';
+
+    public const FULFILLMENT_DELIVERED = 'Delivered';
+
     public const STATUSES = [
         self::STATUS_DRAFT,
         self::STATUS_PENDING,
@@ -89,6 +101,8 @@ class Requisition extends Model
         'budget_status', 'amount_paid', 'reason', 'invoice_attachment', 'invoice_amount',
         'vendor_bank_code', 'vendor_account_number', 'vendor_account_name',
         'vendor_email', 'vendor_address', 'vendor_tax_id', 'vendor_payment_terms',
+        'po_number', 'fulfillment_status', 'shipping_carrier', 'tracking_number',
+        'expected_delivery_date', 'shipped_at', 'delivered_at', 'fulfillment_notes', 'fulfillment_history',
         'submitted_at', 'approved_at', 'po_issued_at', 'received_at',
         'paid_by', 'paid_at', 'reconciled_by', 'reconciled_at',
         'xendit_disbursement_id', 'payment_failure_reason',
@@ -111,6 +125,8 @@ class Requisition extends Model
         'submitted_at' => 'datetime',
         'approved_at' => 'datetime',
         'po_issued_at' => 'datetime',
+        'shipped_at' => 'datetime',
+        'delivered_at' => 'datetime',
         'received_at' => 'datetime',
         'paid_at' => 'datetime',
         'reconciled_at' => 'datetime',

@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import { useAuthStore } from '../../stores/auth';
 import { useI18n } from '../../i18n';
-import { confirmDialog } from '../../composables/useDialog';
+import { confirmDialog, promptDialog } from '../../composables/useDialog';
 import { downloadBlob } from '../../utils/formatting';
 
 interface SessionItem {
@@ -47,12 +47,24 @@ interface EntityItem {
     default_tax_rate: number;
 }
 
+interface ApiKeyItem {
+    id: string;
+    name: string;
+    abilities: string[];
+    last_used_at?: string;
+    expires_at?: string;
+    created_at: string;
+}
+
 const toast = useToast();
 const authStore = useAuthStore();
 const { t } = useI18n();
 const isAdmin = computed(() => authStore.userRole === 'admin');
+const isTwoFactorEnabled = computed(() => Boolean(authStore.currentUser?.two_factor_enabled));
 
 const activeTab = ref<'security' | 'webhooks' | 'erp' | 'entities' | 'compliance'>('security');
+const loading = ref(true);
+const loadError = ref<string | null>(null);
 const processing = ref(false);
 
 // Security / 2FA / Sessions / SSO
@@ -81,10 +93,14 @@ const erpForm = ref({ provider: 'xero', name: '', base_url: '', company_id: '', 
 // Entities & API Keys
 const entities = ref<EntityItem[]>([]);
 const entityForm = ref({ code: '', name: '', legal_name: '', tax_id: '', base_currency: 'IDR', default_tax_rate: 0.11 });
+const apiKeys = ref<ApiKeyItem[]>([]);
 const apiKeyName = ref('');
+const apiKeyScopes = ref<string[]>(['v1:read']);
 const newApiKey = ref('');
 
 const loadAll = async () => {
+    loading.value = true;
+    loadError.value = null;
     try {
         const [sessRes, ssoRes, entRes] = await Promise.all([
             api.get('/security/sessions'),
@@ -96,16 +112,20 @@ const loadAll = async () => {
         entities.value = entRes.data || [];
 
         if (isAdmin.value) {
-            const [whRes, erpRes] = await Promise.all([
+            const [whRes, erpRes, keyRes] = await Promise.all([
                 api.get('/integrations/webhooks'),
                 api.get('/integrations/erp'),
+                api.get('/integrations/api-keys').catch(() => ({ data: [] })),
             ]);
             webhooks.value = whRes.data.endpoints || [];
             availableEvents.value = whRes.data.available_events || [];
             erpConnections.value = erpRes.data.connections || [];
+            apiKeys.value = keyRes.data || [];
         }
-    } catch {
-        toast.warning('Some platform settings could not be loaded.');
+    } catch (e: unknown) {
+        loadError.value = extractApiError(e, 'Some platform settings could not be loaded.');
+    } finally {
+        loading.value = false;
     }
 };
 
@@ -129,30 +149,38 @@ const confirm2fa = async () => {
         const res = await api.post('/security/2fa/enable', { code: totpCode.value });
         recoveryCodes.value = res.data.recovery_codes || [];
         totpCode.value = '';
+        totpSecret.value = '';
+        totpUri.value = '';
+        authStore.updateUser({ two_factor_enabled: true });
         toast.success('2FA enabled! Save your recovery codes.');
     } catch (e: unknown) {
-        toast.error(axios.isAxiosError(e) ? (e.response?.data?.message || 'Invalid code.') : 'Invalid code.');
+        toast.error(extractApiError(e, 'Invalid code.'));
     } finally {
         processing.value = false;
     }
 };
 
 const disable2fa = async () => {
-    const confirmed = await confirmDialog({
+    const credential = await promptDialog({
         title: 'Disable Two-Factor Authentication',
-        message: 'Disabling 2FA will reduce account protection for approvals and disbursements. Continue?',
+        message: 'Enter your current account password OR a valid 6-digit authenticator code to disable 2FA:',
+        placeholder: 'Password or 6-digit TOTP code',
         confirmText: 'Disable 2FA',
-        danger: true,
+        required: true,
     });
-    if (!confirmed) return;
+    if (!credential?.trim()) return;
+    const trimmed = credential.trim();
+    const payload = /^\d{6}$/.test(trimmed) ? { code: trimmed } : { password: trimmed };
     processing.value = true;
     try {
-        await api.post('/security/2fa/disable');
+        await api.post('/security/2fa/disable', payload);
         totpSecret.value = '';
+        totpUri.value = '';
         recoveryCodes.value = [];
+        authStore.updateUser({ two_factor_enabled: false });
         toast.success('2FA disabled.');
     } catch (e: unknown) {
-        toast.error(axios.isAxiosError(e) ? (e.response?.data?.message || 'Failed to disable 2FA.') : 'Failed to disable 2FA.');
+        toast.error(extractApiError(e, 'Failed to disable 2FA.'));
     } finally {
         processing.value = false;
     }
@@ -198,6 +226,34 @@ const revokeOtherSessions = async () => {
     }
 };
 
+const toggleWebhookEvent = (ev: string) => {
+    const idx = webhookForm.value.events.indexOf(ev);
+    if (idx >= 0) webhookForm.value.events.splice(idx, 1);
+    else webhookForm.value.events.push(ev);
+};
+
+const deleteWebhook = async (w: WebhookItem) => {
+    const id = w.id || w._id;
+    if (!id) return;
+    const confirmed = await confirmDialog({
+        title: 'Delete Webhook',
+        message: `Remove webhook endpoint "${w.name}"?`,
+        confirmText: 'Delete',
+        danger: true,
+    });
+    if (!confirmed) return;
+    processing.value = true;
+    try {
+        await api.delete(`/integrations/webhooks/${id}`);
+        toast.success('Webhook deleted.');
+        await loadAll();
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to delete webhook.'));
+    } finally {
+        processing.value = false;
+    }
+};
+
 const createWebhook = async () => {
     processing.value = true;
     try {
@@ -206,8 +262,8 @@ const createWebhook = async () => {
         webhookForm.value = { name: '', url: '', channel_type: 'slack', events: ['requisition.approved'] };
         toast.success('Webhook endpoint registered.');
         await loadAll();
-    } catch {
-        toast.error('Failed to register webhook.');
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to register webhook.'));
     } finally {
         processing.value = false;
     }
@@ -272,15 +328,36 @@ const saveEntity = async () => {
 };
 
 const createApiKey = async () => {
-    if (!apiKeyName.value.trim()) return;
+    if (!apiKeyName.value.trim() || apiKeyScopes.value.length === 0) return;
     processing.value = true;
     try {
-        const res = await api.post('/integrations/api-keys', { name: apiKeyName.value.trim(), abilities: ['v1:read', 'v1:write'] });
+        const res = await api.post('/integrations/api-keys', { name: apiKeyName.value.trim(), abilities: apiKeyScopes.value });
         newApiKey.value = res.data.plain_text_token;
         apiKeyName.value = '';
         toast.success('Public API v1 key created. Copy it now — it will not be shown again.');
-    } catch {
-        toast.error('Failed to create API key.');
+        await loadAll();
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to create API key.'));
+    } finally {
+        processing.value = false;
+    }
+};
+
+const revokeApiKey = async (k: ApiKeyItem) => {
+    const confirmed = await confirmDialog({
+        title: 'Revoke API Key',
+        message: `Immediately revoke API key "${k.name}"? Any integration using it will lose access.`,
+        confirmText: 'Revoke',
+        danger: true,
+    });
+    if (!confirmed) return;
+    processing.value = true;
+    try {
+        await api.delete(`/integrations/api-keys/${k.id}`);
+        toast.success('API key revoked.');
+        await loadAll();
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to revoke API key.'));
     } finally {
         processing.value = false;
     }
@@ -339,19 +416,23 @@ export default { name: 'PlatformAdminView' };
             <li class="nav-item"><button class="nav-link fw-bold" :class="{ active: activeTab === 'compliance' }" @click="activeTab = 'compliance'">Audit &amp; PDPA/GDPR</button></li>
         </ul>
 
+        <AsyncState :loading="loading" :error="loadError" @retry="loadAll">
         <!-- TAB 1: SECURITY -->
         <div v-if="activeTab === 'security'" class="row g-4">
             <div class="col-lg-6">
                 <div class="card border-0 shadow-sm p-4 mb-4">
-                    <h6 class="fw-bold mb-2"><i class="fa-solid fa-shield-halved me-2 text-primary"></i>Two-Factor Authentication (TOTP)</h6>
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <h6 class="fw-bold mb-0"><i class="fa-solid fa-shield-halved me-2 text-primary"></i>Two-Factor Authentication (TOTP)</h6>
+                        <span class="badge" :class="isTwoFactorEnabled ? 'bg-success' : 'bg-secondary'">{{ isTwoFactorEnabled ? 'Enabled' : 'Disabled' }}</span>
+                    </div>
                     <p class="small text-muted">Protect approvals and disbursements with Google Authenticator or Authy.</p>
                     <div class="d-flex flex-wrap gap-2 mb-3">
-                        <button @click="start2faSetup" class="btn btn-dark btn-sm fw-bold" :disabled="processing">Generate 2FA Secret</button>
-                        <button @click="disable2fa" class="btn btn-outline-danger btn-sm" :disabled="processing">Disable 2FA</button>
+                        <button v-if="!isTwoFactorEnabled" @click="start2faSetup" class="btn btn-dark btn-sm fw-bold" :disabled="processing">Generate 2FA Secret</button>
+                        <button v-if="isTwoFactorEnabled" @click="disable2fa" class="btn btn-outline-danger btn-sm" :disabled="processing">Disable 2FA</button>
                     </div>
                     <div v-if="totpSecret" class="bg-light p-3 rounded border small mb-3">
                         <div class="mb-1"><strong>Secret Key:</strong> <code class="user-select-all">{{ totpSecret }}</code></div>
-                        <div class="text-muted text-truncate mb-2">URI: {{ totpUri }}</div>
+                        <div class="text-muted text-break mb-2" style="font-size: 0.72rem;">OTPAuth URI: <code class="user-select-all">{{ totpUri }}</code></div>
                         <div class="input-group input-group-sm">
                             <input v-model="totpCode" type="text" maxlength="6" class="form-control" placeholder="Enter 6-digit code">
                             <button @click="confirm2fa" class="btn btn-success fw-bold" :disabled="processing || totpCode.length !== 6">Verify &amp; Enable</button>
@@ -408,7 +489,16 @@ export default { name: 'PlatformAdminView' };
                         </select>
                     </div>
                     <div class="mb-3"><label class="form-label small fw-bold text-secondary">Target URL</label><input v-model="webhookForm.url" type="url" class="form-control form-control-sm" placeholder="https://hooks.slack.com/services/..."></div>
-                    <button @click="createWebhook" class="btn btn-dark btn-sm w-100 fw-bold" :disabled="processing || !webhookForm.name || !webhookForm.url">Register Webhook</button>
+                    <div v-if="availableEvents.length > 0" class="mb-3">
+                        <label class="form-label small fw-bold text-secondary">Subscribed Events</label>
+                        <div class="d-flex flex-wrap gap-2">
+                            <label v-for="ev in availableEvents" :key="ev" class="form-check form-check-inline small m-0">
+                                <input type="checkbox" class="form-check-input" :checked="webhookForm.events.includes(ev)" @change="toggleWebhookEvent(ev)">
+                                <span class="form-check-label font-monospace">{{ ev }}</span>
+                            </label>
+                        </div>
+                    </div>
+                    <button @click="createWebhook" class="btn btn-dark btn-sm w-100 fw-bold" :disabled="processing || !webhookForm.name || !webhookForm.url || webhookForm.events.length === 0">Register Webhook</button>
                     <div v-if="newSigningSecret" class="alert alert-info small mt-3 mb-0">
                         <strong>HMAC Signing Secret:</strong> <code class="user-select-all">{{ newSigningSecret }}</code>
                     </div>
@@ -422,7 +512,10 @@ export default { name: 'PlatformAdminView' };
                             <div class="fw-bold">{{ w.name }} <span class="badge bg-dark text-uppercase ms-1">{{ w.channel_type }}</span></div>
                             <div class="text-muted text-truncate">{{ w.url }}</div>
                         </div>
-                        <button @click="testWebhook(w)" class="btn btn-sm btn-outline-primary flex-shrink-0" :disabled="processing">Send Test</button>
+                        <div class="d-flex gap-1 flex-shrink-0">
+                            <button @click="testWebhook(w)" class="btn btn-sm btn-outline-primary" :disabled="processing">Send Test</button>
+                            <button @click="deleteWebhook(w)" class="btn btn-sm btn-outline-danger" :disabled="processing" aria-label="Delete webhook"><i class="fa-solid fa-trash" aria-hidden="true"></i></button>
+                        </div>
                     </div>
                     <div v-if="webhooks.length === 0" class="text-muted small text-center py-3">No webhook endpoints registered yet.</div>
                 </div>
@@ -445,6 +538,7 @@ export default { name: 'PlatformAdminView' };
                         </select>
                     </div>
                     <div class="mb-2"><label class="form-label small fw-bold text-secondary">Connection Name</label><input v-model="erpForm.name" class="form-control form-control-sm" placeholder="PT BoxQ Indonesia Production"></div>
+                    <div class="mb-2"><label class="form-label small fw-bold text-secondary">Base API URL (Optional)</label><input v-model="erpForm.base_url" type="url" class="form-control form-control-sm" placeholder="https://api.xero.com/api.xro/2.0"></div>
                     <div class="mb-2"><label class="form-label small fw-bold text-secondary">Company / Tenant ID</label><input v-model="erpForm.company_id" class="form-control form-control-sm"></div>
                     <div class="mb-3"><label class="form-label small fw-bold text-secondary">API Key / OAuth Token (Encrypted at rest)</label><input v-model="erpForm.api_key" type="password" class="form-control form-control-sm"></div>
                     <button @click="saveErp" class="btn btn-dark btn-sm w-100 fw-bold" :disabled="processing || !erpForm.name">Save ERP Connection</button>
@@ -478,8 +572,10 @@ export default { name: 'PlatformAdminView' };
                                 <option value="IDR">IDR</option><option value="USD">USD</option><option value="SGD">SGD</option><option value="EUR">EUR</option>
                             </select>
                         </div>
-                        <div class="col-12 col-sm-8"><input v-model="entityForm.legal_name" class="form-control form-control-sm" placeholder="Full Legal Entity Name"></div>
-                        <div class="col-12 col-sm-4"><button @click="saveEntity" class="btn btn-dark btn-sm w-100 fw-bold" :disabled="processing || !entityForm.code || !entityForm.name || !entityForm.legal_name">Add Entity</button></div>
+                        <div class="col-12 col-sm-6"><input v-model="entityForm.legal_name" class="form-control form-control-sm" placeholder="Full Legal Entity Name"></div>
+                        <div class="col-6 col-sm-3"><input v-model="entityForm.tax_id" class="form-control form-control-sm" placeholder="Tax ID / NPWP"></div>
+                        <div class="col-6 col-sm-3"><input v-model.number="entityForm.default_tax_rate" type="number" step="0.01" min="0" max="1" class="form-control form-control-sm" placeholder="Tax (0.11)"></div>
+                        <div class="col-12"><button @click="saveEntity" class="btn btn-dark btn-sm w-100 fw-bold" :disabled="processing || !entityForm.code || !entityForm.name || !entityForm.legal_name">Add Entity</button></div>
                     </div>
                     <div v-for="e in entities" :key="e.id || e._id" class="border rounded p-2 px-3 mb-2 d-flex justify-content-between align-items-center flex-wrap gap-2 small">
                         <div><strong>{{ e.code }}</strong> — {{ e.legal_name }}</div>
@@ -491,13 +587,32 @@ export default { name: 'PlatformAdminView' };
                 <div class="card border-0 shadow-sm p-4">
                     <h6 class="fw-bold mb-2">Public REST API v1 Keys</h6>
                     <p class="small text-muted">Endpoints: <code>/api/v1/requisitions</code>, <code>/api/v1/purchase-orders</code>, <code>/api/v1/vendors</code>, <code>/api/v1/invoices</code>, <code>/api/v1/payments</code></p>
+                    <div class="d-flex gap-3 mb-2 small">
+                        <label class="form-check">
+                            <input v-model="apiKeyScopes" type="checkbox" value="v1:read" class="form-check-input">
+                            <span class="form-check-label font-monospace">v1:read</span>
+                        </label>
+                        <label class="form-check">
+                            <input v-model="apiKeyScopes" type="checkbox" value="v1:write" class="form-check-input">
+                            <span class="form-check-label font-monospace">v1:write</span>
+                        </label>
+                    </div>
                     <div class="input-group input-group-sm mb-3">
                         <input v-model="apiKeyName" class="form-control" placeholder="Key label (e.g. BI Warehouse Sync)">
-                        <button @click="createApiKey" class="btn btn-dark fw-bold" :disabled="processing || !apiKeyName.trim()">Generate Key</button>
+                        <button @click="createApiKey" class="btn btn-dark fw-bold" :disabled="processing || !apiKeyName.trim() || apiKeyScopes.length === 0">Generate Key</button>
                     </div>
-                    <div v-if="newApiKey" class="alert alert-warning small mb-0">
+                    <div v-if="newApiKey" class="alert alert-warning small mb-3">
                         <strong>Bearer Token (copy now):</strong><br>
                         <code class="user-select-all">{{ newApiKey }}</code>
+                    </div>
+                    <div v-if="apiKeys.length > 0" class="list-group list-group-flush small">
+                        <div v-for="k in apiKeys" :key="k.id" class="list-group-item px-0 d-flex justify-content-between align-items-center flex-wrap gap-2">
+                            <div>
+                                <div class="fw-bold">{{ k.name.replace(/^api_key:/, '') }}</div>
+                                <div class="text-muted">Scopes: <span class="font-monospace">{{ k.abilities.join(', ') }}</span></div>
+                            </div>
+                            <button @click="revokeApiKey(k)" class="btn btn-sm btn-outline-danger" :disabled="processing">Revoke</button>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -520,5 +635,6 @@ export default { name: 'PlatformAdminView' };
                 </div>
             </div>
         </div>
+        </AsyncState>
     </MainLayout>
 </template>

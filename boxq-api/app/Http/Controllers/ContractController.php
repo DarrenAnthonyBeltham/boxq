@@ -116,13 +116,26 @@ class ContractController extends Controller
             'title' => ['sometimes', 'string', 'max:255'],
             'status' => ['sometimes', 'string', 'in:draft,active,expiring,expired,terminated'],
             'starts_at' => ['sometimes', 'date'],
-            'ends_at' => ['sometimes', 'date'],
+            'ends_at' => ['sometimes', 'date', 'after_or_equal:starts_at'],
             'auto_renew' => ['sometimes', 'boolean'],
             'committed_spend_cap' => ['sometimes', 'numeric', 'min:0'],
             'enforce_prices' => ['sometimes', 'boolean'],
             'notes' => ['nullable', 'string', 'max:2000'],
             'agreed_prices' => ['sometimes', 'array'],
+            'agreed_prices.*.sku' => ['nullable', 'string', 'max:100'],
+            'agreed_prices.*.product_name' => ['required_with:agreed_prices', 'string', 'max:255'],
+            'agreed_prices.*.agreed_unit_price' => ['required_with:agreed_prices', 'numeric', 'min:0'],
+            'agreed_prices.*.baseline_unit_price' => ['nullable', 'numeric', 'min:0'],
+            'agreed_prices.*.min_qty' => ['nullable', 'numeric', 'min:0'],
+            'agreed_prices.*.max_qty' => ['nullable', 'numeric', 'min:0'],
         ]);
+
+        if (isset($validated['title'])) {
+            $validated['title'] = strip_tags((string) $validated['title']);
+        }
+        if (array_key_exists('notes', $validated) && $validated['notes'] !== null) {
+            $validated['notes'] = strip_tags((string) $validated['notes']);
+        }
 
         $contract->fill($validated);
         $contract->save();

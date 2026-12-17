@@ -45,6 +45,13 @@ class AppServiceProvider extends ServiceProvider
         JsonResource::withoutWrapping();
 
         Sanctum::usePersonalAccessTokenModel(PersonalAccessToken::class);
+        Sanctum::authenticateAccessTokensUsing(static function (PersonalAccessToken $accessToken, bool $isValid): bool {
+            if ($accessToken->expires_at) {
+                return $accessToken->expires_at->isFuture();
+            }
+
+            return $isValid;
+        });
 
         Requisition::observe(RequisitionObserver::class);
 

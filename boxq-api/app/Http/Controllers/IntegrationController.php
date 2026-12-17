@@ -7,10 +7,12 @@ use App\Models\PersonalAccessToken;
 use App\Models\WebhookEndpoint;
 use App\Services\ErpSyncService;
 use App\Services\WebhookDispatcher;
+use DomainException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Throwable;
 
@@ -24,12 +26,11 @@ class IntegrationController extends Controller
     public function health(): JsonResponse
     {
         $dbOk = true;
-        $dbError = null;
         try {
-            DB::connection('mongodb')->getMongoClient()->listDatabases();
+            DB::connection('mongodb')->getMongoDB()->command(['ping' => 1]);
         } catch (Throwable $e) {
             $dbOk = false;
-            $dbError = $e->getMessage();
+            Log::error('MongoDB health check failed.', ['error' => $e->getMessage()]);
         }
 
         $cacheOk = true;
@@ -44,7 +45,7 @@ class IntegrationController extends Controller
             'status' => $dbOk && $cacheOk ? 'healthy' : 'degraded',
             'timestamp' => now()->toISOString(),
             'checks' => [
-                'mongodb' => ['ok' => $dbOk, 'error' => $dbError],
+                'mongodb' => ['ok' => $dbOk],
                 'cache' => ['ok' => $cacheOk],
             ],
         ], $dbOk ? 200 : 503);
@@ -76,6 +77,12 @@ class IntegrationController extends Controller
             'events' => ['required', 'array', 'min:1'],
             'events.*' => ['string', 'in:'.implode(',', WebhookEndpoint::EVENTS)],
         ]);
+
+        try {
+            $this->webhooks->assertSafeUrl((string) $validated['url']);
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
 
         $secret = 'whsec_'.Str::random(32);
 
@@ -169,6 +176,45 @@ class IntegrationController extends Controller
     }
 
     // --- Public REST API v1 Scoped API Keys ---
+    public function listApiKeys(Request $request): JsonResponse
+    {
+        if (! $request->user()->hasPermission('integrations.manage')) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
+        $keys = PersonalAccessToken::query()
+            ->where('tokenable_id', (string) $request->user()->getKey())
+            ->where('name', 'like', 'api_key:%')
+            ->orderBy('created_at', 'desc')
+            ->get()
+            ->map(fn (PersonalAccessToken $t) => [
+                'id' => (string) $t->getKey(),
+                'name' => $t->name,
+                'abilities' => $t->abilities ?? [],
+                'last_used_at' => $t->last_used_at,
+                'expires_at' => $t->expires_at,
+                'created_at' => $t->created_at,
+            ])
+            ->values();
+
+        return response()->json($keys);
+    }
+
+    public function revokeApiKey(Request $request, string $tokenId): JsonResponse
+    {
+        if (! $request->user()->hasPermission('integrations.manage')) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
+        PersonalAccessToken::query()
+            ->where('_id', $tokenId)
+            ->where('tokenable_id', (string) $request->user()->getKey())
+            ->where('name', 'like', 'api_key:%')
+            ->delete();
+
+        return response()->json(null, 204);
+    }
+
     public function createApiKey(Request $request): JsonResponse
     {
         if (! $request->user()->hasPermission('integrations.manage')) {

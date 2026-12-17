@@ -18,7 +18,14 @@ class InvoiceController extends Controller
     {
         $this->authorize('viewAny', Invoice::class);
 
+        $user = $request->user();
         $query = Invoice::query()->orderBy('created_at', 'desc');
+
+        if ($user->isManager() && ! $user->isAdmin() && ! $user->isFinance() && ! $user->isVp() && ! $user->hasPermission('invoices.view')) {
+            $allowedDepts = array_values(array_unique(array_filter(array_merge([$user->department], $user->delegatedDepartments()))));
+            $allowedReqIds = Requisition::query()->whereIn('department', $allowedDepts)->pluck('_id')->map(fn ($id) => (string) $id)->all();
+            $query->whereIn('requisition_id', $allowedReqIds);
+        }
 
         if ($request->filled('match_status')) {
             $query->where('match_status', (string) $request->input('match_status'));
@@ -81,21 +88,29 @@ class InvoiceController extends Controller
         $requisition = Requisition::query()->findOrFail($validated['requisition_id']);
         $this->authorize('view', $requisition);
 
-        $invoice = $this->invoices->createAndMatch(
-            $requisition,
-            $request->user(),
-            $validated,
-            $request->file('invoice')
-        );
+        try {
+            $invoice = $this->invoices->createAndMatch(
+                $requisition,
+                $request->user(),
+                $validated,
+                $request->file('invoice')
+            );
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
 
         return response()->json(new InvoiceResource($invoice), 201);
     }
 
     public function rematch(Invoice $invoice): JsonResponse
     {
-        $this->authorize('view', $invoice);
+        $this->authorize('create', Invoice::class);
 
-        $updated = $this->invoices->rematch($invoice);
+        try {
+            $updated = $this->invoices->rematch($invoice);
+        } catch (DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
 
         return response()->json(new InvoiceResource($updated));
     }

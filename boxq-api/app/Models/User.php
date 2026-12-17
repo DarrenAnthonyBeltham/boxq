@@ -150,13 +150,14 @@ class User extends Authenticatable
      */
     public function delegatedDepartments(): array
     {
-        $today = now()->toDateString();
+        $startOfToday = now()->startOfDay();
+        $endOfToday = now()->endOfDay();
 
         return static::query()
             ->where('delegated_to_id', (string) $this->getKey())
             ->whereNotNull('delegation_start')
-            ->where('delegation_start', '<=', $today)
-            ->where('delegation_end', '>=', $today)
+            ->where('delegation_start', '<=', $endOfToday)
+            ->where('delegation_end', '>=', $startOfToday)
             ->pluck('department')
             ->filter()
             ->unique()

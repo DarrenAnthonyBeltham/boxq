@@ -49,7 +49,7 @@ Artisan::command('boxq:run-scheduled-reports', function (ScheduledReportDispatch
 
 Schedule::command('boxq:run-scheduled-reports')->hourly();
 
-Artisan::command('boxq:process-recurring-requisitions', function (RequisitionCalculator $calc, RequisitionWorkflowService $workflow) {
+Artisan::command('boxq:process-recurring-requisitions', function (RequisitionCalculator $calc, RequisitionWorkflowService $workflow, \App\Services\BudgetService $budgets) {
     $due = RecurringRequisition::query()
         ->where('is_active', true)
         ->where('next_run_at', '<=', now())
@@ -61,6 +61,18 @@ Artisan::command('boxq:process-recurring-requisitions', function (RequisitionCal
         $currency = (string) ($payload['currency'] ?? 'USD');
         $hasTax = (bool) ($payload['has_tax'] ?? true);
         $totals = $calc->calculate($items, $hasTax, $currency);
+
+        $budgetBlocked = false;
+        $budgetStatus = 'ok';
+        $isOverBudget = false;
+        if ($rec->auto_submit) {
+            $check = $budgets->check((string) $rec->department, (float) $totals['total_price_usd'], $rec->category);
+            $budgetBlocked = ! empty($check['is_hard_blocked']);
+            $budgetStatus = (string) ($check['status'] ?? 'ok');
+            $isOverBudget = ! empty($check['is_over_budget']);
+        }
+
+        $shouldSubmit = $rec->auto_submit && ! $budgetBlocked;
 
         $req = Requisition::create([
             'user_id' => (string) $rec->user_id,
@@ -77,12 +89,25 @@ Artisan::command('boxq:process-recurring-requisitions', function (RequisitionCal
             'currency' => $currency,
             'exchange_rate' => $totals['exchange_rate'],
             'cost_centers' => (array) ($payload['cost_centers'] ?? [['department' => $rec->department, 'percentage' => 100]]),
-            'status' => $rec->auto_submit ? Requisition::STATUS_PENDING : Requisition::STATUS_DRAFT,
+            'status' => $shouldSubmit ? Requisition::STATUS_PENDING : Requisition::STATUS_DRAFT,
+            'is_over_budget' => $isOverBudget,
+            'budget_status' => $budgetStatus,
+            'reason' => $budgetBlocked ? 'Saved as Draft: exceeds remaining department budget.' : null,
             'amount_paid' => 0,
         ]);
 
-        if ($rec->auto_submit && ($user = User::query()->find($rec->user_id))) {
+        if ($shouldSubmit && ($user = User::query()->find($rec->user_id))) {
+            $budgets->reserve($req, $user);
             $workflow->initialize($req, $user);
+        } elseif ($budgetBlocked) {
+            \App\Models\Notification::create([
+                'user_id' => (string) $rec->user_id,
+                'title' => "Recurring Requisition Held as Draft: {$rec->name}",
+                'message' => 'Auto-submission was held because it exceeds your remaining department budget.',
+                'type' => 'warning',
+                'link' => '/requisition/'.$req->getKey(),
+                'is_read' => false,
+            ]);
         }
 
         $rec->last_run_at = now();

@@ -2,12 +2,13 @@
 import { ref, reactive, onMounted } from 'vue';
 import { useRouter } from 'vue-router';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
+import AsyncState from '../../components/AsyncState.vue';
 import CsvImportModal from '../../components/CsvImportModal.vue';
 import { confirmDialog } from '../../composables/useDialog';
 import { useI18n } from '../../i18n';
+import { formatMoney } from '../../utils/formatting';
 
 interface Product {
     _id?: string;
@@ -25,6 +26,7 @@ const toast = useToast();
 const { t } = useI18n();
 const products = ref<Product[]>([]);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const isSubmitting = ref(false);
 const showForm = ref(false);
 const showCsvModal = ref(false);
@@ -57,11 +59,12 @@ onMounted(async () => {
 
 const fetchProducts = async () => {
     loading.value = true;
+    loadError.value = null;
     try {
         const response = await api.get('/products', { params: { include_inactive: 1 } });
         products.value = Array.isArray(response.data) ? response.data : (response.data?.data || []);
-    } catch {
-        toast.error('Failed to load products.');
+    } catch (e: unknown) {
+        loadError.value = extractApiError(e, 'Failed to load products.');
     } finally {
         loading.value = false;
     }
@@ -109,10 +112,7 @@ const submitForm = async () => {
         await fetchProducts();
         resetForm();
     } catch (error: unknown) {
-        const msg = axios.isAxiosError(error)
-            ? (error.response?.data?.message || 'Failed to save product. Please ensure the SKU is unique.')
-            : 'Failed to save product. Please ensure the SKU is unique.';
-        toast.error(msg);
+        toast.error(extractApiError(error, 'Failed to save product. Please ensure the SKU is unique.'));
     } finally {
         isSubmitting.value = false;
     }
@@ -201,13 +201,16 @@ export default {
             </form>
         </div>
 
-        <div v-if="loading" class="text-center py-5">
-            <div class="spinner-border text-secondary" role="status">
-                <span class="visually-hidden">{{ t('common.loading') }}</span>
-            </div>
-        </div>
-
-        <div v-else-if="!showForm" class="card border-0 shadow-sm">
+        <div v-if="!showForm" class="card border-0 shadow-sm">
+            <AsyncState
+                :loading="loading"
+                :error="loadError"
+                :empty="products.length === 0"
+                empty-title="No catalog products yet"
+                empty-message="Click Add Product or Import CSV to populate the catalog."
+                empty-icon="fa-box-open"
+                @retry="fetchProducts"
+            >
             <div class="card-body p-0 table-responsive">
                 <table class="table table-hover align-middle mb-0">
                     <thead class="bg-light">
@@ -221,14 +224,11 @@ export default {
                         </tr>
                     </thead>
                     <tbody>
-                        <tr v-if="products.length === 0">
-                            <td colspan="6" class="text-center py-5 text-muted">No catalog products yet. Click "Add Product" or "Import CSV" to populate the catalog.</td>
-                        </tr>
                         <tr v-for="product in products" :key="product._id || product.id">
                             <td class="ps-4 font-monospace small text-muted">{{ product.sku }}</td>
                             <td class="fw-bold text-dark">{{ product.name }}</td>
                             <td><span class="badge bg-light text-dark border">{{ product.category }}</span></td>
-                            <td class="fw-bold">${{ Number(product.price).toFixed(2) }}</td>
+                            <td class="fw-bold">{{ formatMoney(product.price, 'USD') }}</td>
                             <td>
                                 <span v-if="product.is_active" class="badge bg-success bg-opacity-75">Active</span>
                                 <span v-else class="badge bg-danger bg-opacity-75">Inactive</span>
@@ -245,6 +245,7 @@ export default {
                     </tbody>
                 </table>
             </div>
+            </AsyncState>
         </div>
         <CsvImportModal resource="products" :show="showCsvModal" @close="showCsvModal = false" @imported="fetchProducts" />
     </MainLayout>

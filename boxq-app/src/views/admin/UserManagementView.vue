@@ -1,23 +1,32 @@
 <script setup lang="ts">
 import { ref, onMounted, watch } from 'vue';
 import { useToast } from 'vue-toastification';
-import axios from 'axios';
-import api from '../../services/api';
+import api, { extractApiError } from '../../services/api';
 import MainLayout from '../../layouts/MainLayout.vue';
 import PaginationBar from '../../components/PaginationBar.vue';
+import AsyncState from '../../components/AsyncState.vue';
+import { useI18n } from '../../i18n';
+import { useAuthStore } from '../../stores/auth';
+import { confirmDialog } from '../../composables/useDialog';
 
 interface User {
     _id: string;
+    id?: string;
     name: string;
     email: string;
     role: string;
     department: string;
+    is_active?: boolean;
+    permissions?: string[];
     created_at: string;
 }
 
 const toast = useToast();
+const authStore = useAuthStore();
+const { t } = useI18n();
 const users = ref<User[]>([]);
 const loading = ref(true);
+const loadError = ref<string | null>(null);
 const searchQuery = ref('');
 
 const pagination = ref({ current_page: 1, last_page: 1, total: 0 });
@@ -33,16 +42,25 @@ const form = ref({
     email: '',
     password: '',
     role: 'employee',
-    department: ''
+    department: '',
+    is_active: true,
 });
+
+const showPermModal = ref(false);
+const permUser = ref<User | null>(null);
+const permCatalog = ref<string[]>([]);
+const roleDefaults = ref<Record<string, string[]>>({});
+const selectedPerms = ref<string[]>([]);
+const savingPerms = ref(false);
 
 const departments = ['Engineering', 'Marketing', 'Sales', 'HR', 'Finance', 'IT', 'Operations', 'External Vendor'];
 
 const fetchUsers = async (page = 1) => {
     loading.value = true;
+    loadError.value = null;
     try {
         const response = await api.get('/users', { params: { page, search: searchQuery.value } });
-        users.value = response.data.data;
+        users.value = response.data.data || [];
         const meta = response.data.meta || response.data;
         pagination.value = {
             current_page: meta.current_page ?? 1,
@@ -50,7 +68,7 @@ const fetchUsers = async (page = 1) => {
             total: meta.total ?? users.value.length
         };
     } catch (error) {
-        toast.error("Failed to load users.");
+        loadError.value = extractApiError(error, t('users.loadError'));
     } finally {
         loading.value = false;
     }
@@ -72,7 +90,7 @@ watch(() => form.value.role, (newRole) => {
 const openCreateModal = () => {
     isEditMode.value = false;
     editingUserId.value = null;
-    form.value = { name: '', email: '', password: '', role: 'employee', department: '' };
+    form.value = { name: '', email: '', password: '', role: 'employee', department: '', is_active: true };
     showModal.value = true;
 };
 
@@ -84,9 +102,66 @@ const openEditModal = (user: User) => {
         email: user.email, 
         password: '', 
         role: user.role, 
-        department: user.department 
+        department: user.department,
+        is_active: user.is_active !== false,
     };
     showModal.value = true;
+};
+
+const openPermissionsModal = async (user: User) => {
+    permUser.value = user;
+    showPermModal.value = true;
+    if (permCatalog.value.length === 0) {
+        try {
+            const res = await api.get('/security/permissions');
+            permCatalog.value = res.data.permissions || [];
+            roleDefaults.value = res.data.role_defaults || {};
+        } catch (e: unknown) {
+            toast.error(extractApiError(e, 'Failed to load permissions catalog.'));
+        }
+    }
+    const existing = Array.isArray(user.permissions) && user.permissions.length > 0
+        ? user.permissions
+        : (roleDefaults.value[user.role] || []);
+    selectedPerms.value = [...existing];
+};
+
+const togglePerm = (perm: string) => {
+    const idx = selectedPerms.value.indexOf(perm);
+    if (idx >= 0) selectedPerms.value.splice(idx, 1);
+    else selectedPerms.value.push(perm);
+};
+
+const savePermissions = async () => {
+    if (!permUser.value) return;
+    savingPerms.value = true;
+    try {
+        await api.put(`/users/${permUser.value._id}/permissions`, { permissions: selectedPerms.value });
+        toast.success(`Permissions updated for ${permUser.value.name}.`);
+        showPermModal.value = false;
+        await fetchUsers(pagination.value.current_page);
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to update permissions.'));
+    } finally {
+        savingPerms.value = false;
+    }
+};
+
+const anonymizeUser = async (user: User) => {
+    const confirmed = await confirmDialog({
+        title: 'PDPA / GDPR Anonymize User',
+        message: `Permanently anonymize "${user.name}" (${user.email})? This deactivates the account, revokes tokens, and scrubs PII while preserving financial audit trails.`,
+        confirmText: 'Anonymize User',
+        danger: true,
+    });
+    if (!confirmed) return;
+    try {
+        await api.post(`/compliance/anonymize/${user._id}`);
+        toast.success('User account anonymized.');
+        await fetchUsers(pagination.value.current_page);
+    } catch (e: unknown) {
+        toast.error(extractApiError(e, 'Failed to anonymize user.'));
+    }
 };
 
 const saveUser = async () => {
@@ -112,11 +187,7 @@ const saveUser = async () => {
         showModal.value = false;
         fetchUsers(pagination.value.current_page);
     } catch (error: unknown) {
-        if (axios.isAxiosError(error)) {
-            toast.error(error.response?.data?.message || "Failed to save user. Check for duplicate emails.");
-        } else {
-            toast.error("Failed to save user.");
-        }
+        toast.error(extractApiError(error, 'Failed to save user. Check for duplicate emails.'));
     } finally {
         isSubmitting.value = false;
     }
@@ -138,11 +209,11 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
     <MainLayout>
         <div class="mb-4 d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 fade-in">
             <div>
-                <h3 class="fw-bold text-dark mb-1">User Directory</h3>
-                <p class="text-muted mb-0">Manage system access, roles, and vendor accounts.</p>
+                <h3 class="fw-bold text-dark mb-1">{{ t('users.title') }}</h3>
+                <p class="text-muted mb-0">{{ t('users.subtitle') }}</p>
             </div>
             <button @click="openCreateModal" class="btn btn-dark shadow-sm fw-bold px-4">
-                <i class="fa-solid fa-user-plus me-2"></i>Add New User
+                <i class="fa-solid fa-user-plus me-2"></i>{{ t('users.addUser') }}
             </button>
         </div>
 
@@ -150,59 +221,73 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
             <div class="card-header bg-white border-bottom p-3">
                 <div class="input-group" style="max-width: 400px;">
                     <span class="input-group-text bg-light border-end-0"><i class="fa-solid fa-magnifying-glass text-muted"></i></span>
-                    <input v-model="searchQuery" type="text" class="form-control border-start-0 bg-light" placeholder="Search users by name, email, dept...">
+                    <input v-model="searchQuery" type="text" class="form-control border-start-0 bg-light" :placeholder="t('users.searchPlaceholder')">
                 </div>
             </div>
 
-            <div class="table-responsive">
-                <table class="table table-hover align-middle mb-0">
-                    <thead class="bg-light text-muted small fw-bold text-uppercase">
-                        <tr>
-                            <th class="py-3 px-4 border-0">Name</th>
-                            <th class="py-3 border-0">Email Account</th>
-                            <th class="py-3 border-0">Role</th>
-                            <th class="py-3 border-0">Department</th>
-                            <th class="py-3 border-0">Date Added</th>
-                            <th class="py-3 px-4 border-0 text-end">Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody v-if="loading">
-                        <tr><td colspan="6" class="text-center py-5"><div class="spinner-border text-primary" role="status"></div></td></tr>
-                    </tbody>
-                    <tbody v-else-if="users.length === 0">
-                        <tr><td colspan="6" class="text-center py-5 text-muted">No users found.</td></tr>
-                    </tbody>
-                    <tbody v-else>
-                        <tr v-for="u in users" :key="u._id" class="border-bottom hover-row">
-                            <td class="px-4 py-3 fw-bold text-dark">
-                                <div class="d-flex align-items-center gap-3">
-                                    <div class="bg-light text-secondary rounded-circle d-flex align-items-center justify-content-center fw-bold flex-shrink-0" style="width: 36px; height: 36px;">
-                                        {{ u.name.charAt(0).toUpperCase() }}
+            <AsyncState
+                :loading="loading"
+                :error="loadError"
+                :empty="!loading && !loadError && users.length === 0"
+                :empty-message="t('users.empty')"
+                empty-icon="fa-solid fa-users"
+                @retry="fetchUsers(pagination.current_page)"
+            >
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead class="bg-light text-muted small fw-bold text-uppercase">
+                            <tr>
+                                <th class="py-3 px-4 border-0">Name</th>
+                                <th class="py-3 border-0">Email Account</th>
+                                <th class="py-3 border-0">Role</th>
+                                <th class="py-3 border-0">Department</th>
+                                <th class="py-3 border-0">Date Added</th>
+                                <th class="py-3 px-4 border-0 text-end">{{ t('po.actions') }}</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="u in users" :key="u._id" class="border-bottom hover-row">
+                                <td class="px-4 py-3 fw-bold text-dark">
+                                    <div class="d-flex align-items-center gap-3">
+                                        <div class="bg-light text-secondary rounded-circle d-flex align-items-center justify-content-center fw-bold flex-shrink-0" style="width: 36px; height: 36px;">
+                                            {{ u.name.charAt(0).toUpperCase() }}
+                                        </div>
+                                        <span>{{ u.name }}</span>
+                                        <span v-if="u.is_active === false" class="badge bg-danger bg-opacity-10 text-danger border border-danger">Inactive</span>
                                     </div>
-                                    <span>{{ u.name }}</span>
-                                </div>
-                            </td>
-                            <td class="py-3 text-muted">{{ u.email }}</td>
-                            <td class="py-3"><span class="badge rounded-pill px-3 py-2 text-uppercase" style="font-size: 0.7rem; letter-spacing: 0.5px;" :class="getRoleBadge(u.role)">{{ u.role }}</span></td>
-                            <td class="py-3"><span class="badge bg-light text-dark border">{{ u.department }}</span></td>
-                            <td class="py-3 text-muted small">{{ formatDate(u.created_at) }}</td>
-                            <td class="px-4 py-3 text-end">
-                                <button @click="openEditModal(u)" class="btn btn-light border btn-sm shadow-sm px-3 rounded-pill text-dark hover-primary transition-all">
-                                    <i class="fa-solid fa-pen"></i> Edit
-                                </button>
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-            
-            <PaginationBar
-                v-if="!loading"
-                :current-page="pagination.current_page"
-                :last-page="pagination.last_page"
-                :total="pagination.total"
-                @change="fetchUsers"
-            />
+                                </td>
+                                <td class="py-3 text-muted">{{ u.email }}</td>
+                                <td class="py-3"><span class="badge rounded-pill px-3 py-2 text-uppercase" style="font-size: 0.7rem; letter-spacing: 0.5px;" :class="getRoleBadge(u.role)">{{ u.role }}</span></td>
+                                <td class="py-3"><span class="badge bg-light text-dark border">{{ u.department }}</span></td>
+                                <td class="py-3 text-muted small">{{ formatDate(u.created_at) }}</td>
+                                <td class="px-4 py-3 text-end text-nowrap">
+                                    <button @click="openEditModal(u)" class="btn btn-light border btn-sm shadow-sm px-2 rounded-pill text-dark hover-primary transition-all me-1">
+                                        <i class="fa-solid fa-pen"></i> {{ t('users.edit') }}
+                                    </button>
+                                    <button @click="openPermissionsModal(u)" class="btn btn-outline-primary btn-sm rounded-pill px-2 me-1" title="Granular RBAC Permissions">
+                                        <i class="fa-solid fa-key"></i>
+                                    </button>
+                                    <button
+                                        v-if="u._id !== (authStore.currentUser?.id || authStore.currentUser?._id)"
+                                        @click="anonymizeUser(u)"
+                                        class="btn btn-outline-danger btn-sm rounded-pill px-2"
+                                        title="PDPA / GDPR Anonymize"
+                                    >
+                                        <i class="fa-solid fa-user-slash"></i>
+                                    </button>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <PaginationBar
+                    :current-page="pagination.current_page"
+                    :last-page="pagination.last_page"
+                    :total="pagination.total"
+                    @change="fetchUsers"
+                />
+            </AsyncState>
         </div>
 
         <div v-if="showModal" class="modal-backdrop fade show" style="opacity: 0.5;"></div>
@@ -250,6 +335,12 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                                     <option v-for="dept in departments" :key="dept" :value="dept">{{ dept }}</option>
                                 </select>
                             </div>
+                            <div v-if="isEditMode" class="col-12">
+                                <div class="form-check form-switch">
+                                    <input id="userActiveSwitch" v-model="form.is_active" class="form-check-input" type="checkbox">
+                                    <label class="form-check-label small fw-bold" for="userActiveSwitch">Account Active (uncheck to suspend login)</label>
+                                </div>
+                            </div>
                         </div>
                     </div>
                     <div class="modal-footer border-0 p-3 bg-white">
@@ -257,6 +348,36 @@ const formatDate = (dateString: string) => new Date(dateString).toLocaleDateStri
                         <button type="button" class="btn btn-dark rounded-pill px-4 fw-bold shadow-sm" @click="saveUser" :disabled="isSubmitting">
                             <span v-if="isSubmitting" class="spinner-border spinner-border-sm me-2"></span>
                             <span v-else><i class="fa-solid" :class="isEditMode ? 'fa-save' : 'fa-plus'"></i> {{ isEditMode ? 'Save Changes' : 'Create User' }}</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Granular RBAC Permissions Modal -->
+        <div v-if="showPermModal && permUser" class="modal-backdrop fade show" style="opacity: 0.5;"></div>
+        <div v-if="showPermModal && permUser" class="modal fade show d-block" tabindex="-1" @click.self="showPermModal = false">
+            <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+                <div class="modal-content border-0 shadow-lg rounded-4">
+                    <div class="modal-header bg-dark text-white">
+                        <h5 class="modal-title fw-bold"><i class="fa-solid fa-key me-2"></i>Permissions — {{ permUser.name }}</h5>
+                        <button type="button" class="btn-close btn-close-white" @click="showPermModal = false"></button>
+                    </div>
+                    <div class="modal-body p-4">
+                        <p class="small text-muted mb-3">Grant or revoke granular RBAC capabilities for this user (role: <strong class="text-uppercase">{{ permUser.role }}</strong>).</p>
+                        <div class="row g-2">
+                            <div v-for="perm in permCatalog" :key="perm" class="col-6">
+                                <label class="form-check small">
+                                    <input type="checkbox" class="form-check-input" :checked="selectedPerms.includes(perm)" @change="togglePerm(perm)">
+                                    <span class="form-check-label font-monospace">{{ perm }}</span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-light" @click="showPermModal = false">Cancel</button>
+                        <button type="button" class="btn btn-dark fw-bold" :disabled="savingPerms" @click="savePermissions">
+                            <span v-if="savingPerms" class="spinner-border spinner-border-sm me-2"></span>Save Permissions
                         </button>
                     </div>
                 </div>
