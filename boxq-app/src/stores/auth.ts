@@ -50,9 +50,10 @@ export const useAuthStore = defineStore('auth', {
             localStorage.setItem('token', token);
         },
 
-        updateUser(user: AuthUser) {
-            this.user = user;
-            localStorage.setItem('user', JSON.stringify(user));
+        updateUser(patch: Partial<AuthUser>) {
+            const nextUser = this.user ? { ...this.user, ...patch } : (patch as AuthUser);
+            this.user = nextUser;
+            localStorage.setItem('user', JSON.stringify(nextUser));
         },
 
         async logout() {
